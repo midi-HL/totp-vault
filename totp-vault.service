@@ -1,0 +1,26 @@
+[Unit]
+Description=TOTP Vault local password manager
+After=local-fs.target
+
+[Service]
+User=totp-vault
+Group=totp-vault
+ExecStart=/usr/local/lib/totp-vault/totp-vault -data /var/lib/totp-vault -keys /etc/totp-vault -port 17863
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/totp-vault /var/lib/totp-vault
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
