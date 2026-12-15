@@ -4,11 +4,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,9 +20,44 @@ import (
 )
 
 const maxVault = 24 << 20
+const stateHeadroom = 512
+
+// A v1.0.0 vault could already occupy all 24 MiB before writing a lockout
+// timestamp or changing the authenticator. Always allow that metadata to fit.
+const maxStoredVault = maxVault + stateHeadroom
 
 var errStorage = errors.New("无法安全读写密码库，请检查文件、权限和磁盘空间")
-var errSize = errors.New("超出密码库容量，请分批处理或清理记录")
+var errSize = errors.New("超出密码库容量，请分批处理或清理记录。当前验证码已使用，请等待下一轮再试")
+
+// Keep entropy acquisition injectable for tests. No caller may substitute a
+// predictable value when the operating system random source fails.
+var secureRandomRead = rand.Read
+
+func randomBytes(size int) ([]byte, error) {
+	b := make([]byte, size)
+	n, err := io.ReadFull(randomReader{read: secureRandomRead}, b)
+	if err != nil || n != size {
+		clear(b)
+		return nil, errStorage
+	}
+	return b, nil
+}
+
+type randomReader struct {
+	read func([]byte) (int, error)
+}
+
+func (r randomReader) Read(p []byte) (int, error) {
+	return r.read(p)
+}
+
+func randomToken() (string, error) {
+	b, err := randomBytes(20)
+	if err != nil {
+		return "", err
+	}
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b), nil
+}
 
 // Only this envelope is opened at startup. Items stay independently sealed.
 type state struct {
@@ -48,12 +85,16 @@ type vault struct {
 }
 
 func token() string {
-	b := make([]byte, 20)
-	rand.Read(b)
-	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
+	t, err := randomToken()
+	if err != nil {
+		// Token callers cannot safely continue without unpredictable IDs and
+		// approval capabilities. A panic is fail-closed and net/http recovers it.
+		panic(err)
+	}
+	return t
 }
-func privateDir(path string) error {
-	if err := os.MkdirAll(path, 0700); err != nil {
+func privateDir(path string, requireExisting bool) error {
+	if !requireExisting && os.MkdirAll(path, 0700) != nil {
 		return errStorage
 	}
 	f, err := os.Lstat(path)
@@ -67,7 +108,7 @@ func readPrivate(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !f.Mode().IsRegular() || f.Size() > maxVault || runtime.GOOS != "windows" && f.Mode().Perm() != 0600 {
+	if !f.Mode().IsRegular() || f.Size() > maxStoredVault || runtime.GOOS != "windows" && f.Mode().Perm() != 0600 {
 		return nil, errStorage
 	}
 	return os.ReadFile(path)
@@ -112,9 +153,19 @@ func derive(key []byte, purpose string) (cipher.AEAD, error) {
 	}
 	return cipher.NewGCMWithRandomNonce(block)
 }
-func openVault(data, keys string) (*vault, error) {
-	if privateDir(data) != nil || privateDir(keys) != nil {
+func openVault(data, keys string, requireExisting bool) (*vault, error) {
+	if privateDir(data, requireExisting) != nil || privateDir(keys, requireExisting) != nil {
 		return nil, errStorage
+	}
+	dbPath, keyPath := filepath.Join(data, "vault.enc"), filepath.Join(keys, "master.key")
+	if requireExisting {
+		// Reject missing storage before creating even a lock file.
+		for _, path := range []string{dbPath, keyPath} {
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				return nil, errStorage
+			}
+		}
 	}
 	file, err := lockDir(filepath.Join(data, "vault.lock"))
 	if err != nil {
@@ -126,14 +177,38 @@ func openVault(data, keys string) (*vault, error) {
 			file.Close()
 		}
 	}()
+	lockInfo, err := os.Lstat(filepath.Join(data, "vault.lock"))
+	if err != nil || !lockInfo.Mode().IsRegular() || runtime.GOOS != "windows" && lockInfo.Mode().Perm() != 0600 {
+		return nil, errStorage
+	}
 	v := &vault{data: data, keys: keys, now: time.Now, lock: file}
-	db, de := readPrivate(filepath.Join(data, "vault.enc"))
-	key, ke := readPrivate(filepath.Join(keys, "master.key"))
-	fresh := os.IsNotExist(de) && os.IsNotExist(ke)
+	db, de := readPrivate(dbPath)
+	key, ke := readPrivate(keyPath)
+	// Enforce the same policy under the lock, even if files disappeared
+	// between the preflight check and the actual reads.
+	fresh := !requireExisting && os.IsNotExist(de) && os.IsNotExist(ke)
+	var initialSetup string
 	if fresh {
-		key = make([]byte, 32)
-		rand.Read(key)
-		if atomicFile(filepath.Join(keys, "master.key"), key) != nil {
+		// A retained pairing file indicates an incomplete previous installation.
+		// Don't silently replace it with a new identity during a restore.
+		if _, err := os.Lstat(filepath.Join(keys, "setup.txt")); !os.IsNotExist(err) {
+			return nil, errStorage
+		}
+		key, err = randomBytes(32)
+		if err != nil {
+			return nil, err
+		}
+		initialSetup, err = randomToken()
+		if err != nil {
+			clear(key)
+			return nil, err
+		}
+		if atomicFile(keyPath, key) != nil {
+			clear(key)
+			return nil, errStorage
+		}
+		if atomicFile(filepath.Join(keys, "setup.txt"), []byte(initialSetup+"\n")) != nil {
+			clear(key)
 			return nil, errStorage
 		}
 	} else if de != nil || ke != nil || len(key) != 32 {
@@ -149,11 +224,7 @@ func openVault(data, keys string) (*vault, error) {
 	}
 	clear(key)
 	if fresh {
-		setup := token()
-		if atomicFile(filepath.Join(keys, "setup.txt"), []byte(setup+"\n")) != nil {
-			return nil, errStorage
-		}
-		if err := v.save(state{Proof: sha256.Sum256([]byte(setup))}); err != nil {
+		if err := v.save(state{Proof: sha256.Sum256([]byte(initialSetup))}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -163,7 +234,8 @@ func openVault(data, keys string) (*vault, error) {
 		}
 		if len(v.s.Secret) == 0 {
 			t, err := readPrivate(filepath.Join(keys, "setup.txt"))
-			if err != nil || sha256.Sum256([]byte(strings.TrimSpace(string(t)))) != v.s.Proof {
+			proof := sha256.Sum256([]byte(strings.TrimSpace(string(t))))
+			if err != nil || !hmac.Equal(proof[:], v.s.Proof[:]) {
 				return nil, errStorage
 			}
 		}
@@ -171,12 +243,28 @@ func openVault(data, keys string) (*vault, error) {
 	ok = true
 	return v, nil
 }
+
+// Above the normal write limit, permit only authentication changes, deletion
+// and non-growing edits. Updates keep each sealed record's ID and position.
+func growsRecords(before, after []sealed) bool {
+	if len(before) != len(after) {
+		return len(after) > len(before)
+	}
+	for i := range after {
+		if len(after[i].Data) > len(before[i].Data) {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *vault) save(next state) error {
 	b, err := json.Marshal(next)
 	if err != nil {
 		return errStorage
 	}
-	if len(b)+v.envelope.Overhead() > maxVault {
+	size := len(b) + v.envelope.Overhead()
+	if size > maxStoredVault || size > maxVault-stateHeadroom && growsRecords(v.s.Items, next.Items) {
 		return errSize
 	}
 	data := v.envelope.Seal(nil, nil, b, []byte("vault-v1"))

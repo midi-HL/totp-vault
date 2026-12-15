@@ -20,7 +20,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:17863:127.0.0.1:17863 user@serve
 
 ## 自行安装
 
-从 Releases 选系统和架构匹配的压缩包，核对 SHA256SUMS，解压后运行。Intel 或 AMD 一般选 amd64，Apple 芯片选 darwin-arm64。Linux 或 macOS 在解压目录运行 `./totp-vault`，Windows 在已有终端中运行 `.\totp-vault.exe`。程序不会自行打开浏览器。前台进程退出后再运行同一命令即可。Windows 文件访问控制依赖当前用户的私有配置目录与 ACL，请勿放到共享盘。
+从 Releases 选系统和架构匹配的压缩包，先核对 SHA256SUMS，再解压到独立的空目录。Intel 或 AMD 一般选 amd64，Apple 芯片选 darwin-arm64。普通 Linux 和 macOS 用户可在已有终端运行 `./totp-vault`，Windows 用户运行 `.\totp-vault.exe`。程序不会自行打开浏览器。Windows 上请用个人账户专用的目录和访问控制列表保护文件。
 
 从源代码运行需要 Go 1.24 或更高版本，推荐最新稳定版。Linux 或 macOS 可用以下命令。
 
@@ -30,28 +30,46 @@ go test ./...
 bash start.sh
 ```
 
-首次执行会构建到 bin。也可以执行 `go build -o bin/totp-vault .` 主动更新二进制。手动运行默认用操作系统的用户配置目录下的 totp-vault/data 和 totp-vault/keys。Linux 通常位于 ~/.config。可以传入 `-data`、`-keys`、`-port`，端口变化时相应修改浏览器和隧道的两端。请保持数据和密钥目录独立且专用。
+无参数执行 `bash start.sh` 时，如果已安装本项目 systemd 单元，脚本会启动该服务。其他情况下，源码目录每次都会按 VERSION 构建到 bin，发行目录直接运行包内程序。带参数启动会运行独立进程，请避免与系统服务共用端口或目录。手动运行默认用操作系统的用户配置目录下的 totp-vault/data 和 totp-vault/keys。Linux 通常位于 ~/.config。可以传入 `-data`、`-keys`、`-port`，端口变化时相应修改浏览器和隧道的两端。请保持数据和密钥目录独立且专用。
 
-### Linux 开机自启
+### Linux 开机自启与平台重置恢复
 
-使用 systemd 的主机可以直接在源码或 Linux 发布包目录执行以下命令。请在首次配对前选定手动运行或系统服务，两者默认目录不同。
+以下安装器针对助手服务器。它依赖 systemd、curl、util-linux 提供的 setpriv、flock 和 mountpoint，以及平台已有的 sysbootstrap。先确认 `/home/hatch` 已挂载，并有 root 管理的 `.local/state`、`workspace/sysbootstrap/units` 和可执行的 `workspace/sysbootstrap/restore.sh`。如已有 v1.0.0 服务，先阅读下方迁移步骤。
+
+将源码或已核验的 Linux 发行包放在 `/home/hatch/workspace/` 下独立且可信的目录。进入该目录执行下列命令。源码安装会编译当前版本，发行包安装直接使用包内程序，无需 Go。两者都忽略缓存的 `bin/totp-vault`。
 
 ```sh
 sudo bash install.sh
 sudo systemctl is-active totp-vault
+sudo systemctl is-enabled totp-vault-bootstrap totp-vault
 ```
 
-安装脚本创建无登录账号 totp-vault，将二进制安装到 /usr/local/lib/totp-vault/，设置开机启动并启动服务。重新拉起用 `sudo bash start.sh` 或 `sudo systemctl start totp-vault`。升级时先备份，指定已验证的新二进制执行 `sudo bash install.sh ./totp-vault`。服务管理无需安装 Go。systemd 的存储位置如下。
+安装脚本会拒绝软链接、部分密钥/数据库、未知状态或非持久挂载。它创建无登录服务账号、固定并保存 UID/GID，将恢复程序放到 root 独占的持久目录，在已有的 sysbootstrap 单元目录登记两个系统服务，随后启动。平台重置后，sysbootstrap 会从持久 HOME 恢复单元，账号恢复服务核对持久标记、账号 UID/GID、数据库、主密钥与权限，然后启动原库。缺失数据库或主密钥时不会静默生成一个看似已恢复的新库。首次初始化用独立的 provisioning 标记，中途中断后可以安全续跑。服务依赖 bootstrap 单元，并核验 `/home/hatch` 是挂载点。服务账号 UID/GID 被系统中的其他账号占用时会停止恢复，保留原数据等待管理员处理。
 
-| 路径 | 用途 |
+| 持久主机路径 | 用途 |
 | --- | --- |
-| /var/lib/totp-vault/vault.enc | 加密数据库，含验证状态 |
-| /etc/totp-vault/master.key | 32 字节随机主密钥 |
-| /etc/totp-vault/setup.txt | 仅在首次绑定前使用的配对码 |
+| /home/hatch/.local/state/totp-vault/data/vault.enc | 加密数据库及验证码计数 |
+| /home/hatch/.local/state/totp-vault/keys/master.key | 独立随机主密钥 |
+| /home/hatch/.local/state/totp-vault/keys/setup.txt | 首次绑定前的配对码 |
+| /home/hatch/.local/state/totp-vault/storage-state | root 专属初始化/恢复状态标记 |
+| /home/hatch/.local/state/totp-vault/service-account | 固定的非登录服务 UID/GID |
+
+持久根目录和 system 子目录只有 root 能进入。服务账号独享 data、keys 两个 700 目录，数据库、主密钥、配对码、锁文件和 root 标记均为 600。安装器只登记本项目的单元，保留共享目录和其他项目的权限。systemd 在私有挂载空间中把两个目录映射给服务，初始化时使用 `/run` 下的临时路径，运行时使用 `/var/lib/totp-vault` 和 `/etc/totp-vault`。主机上的运行程序 `/usr/local/lib/totp-vault/totp-vault` 由 root 所有，权限为 755，供本机客户端调用 MCP 桥。
+
+日常启动用 `sudo systemctl start totp-vault` 或 `sudo bash start.sh`。升级前先做分离备份，再从新版包运行 `sudo bash install.sh`。如程序或服务配置有更新，安装器会重启两个单元，检查运行中的程序和回环首页。重启会取消尚未完成的助手请求。
+
+### 从 v1.0.0 系统服务迁移
+
+旧版的宿主机目录可能仍有数据。安装器检测到 `/var/lib/totp-vault` 或 `/etc/totp-vault` 非空会主动停止，连遗留锁文件也算在内。保留旧库之前不要清空目录。以下操作由可信管理员执行，已有其他持久库、文件缺失或账号冲突时请先停止迁移。
+
+1. 停用旧服务，分别加密备份旧 `vault.enc` 和 `master.key`，未绑定时还要备份 `setup.txt`。保留旧版程序和单元以便回滚。用服务账号执行新版程序，传入 `-init-only -require-existing -data /var/lib/totp-vault -keys /etc/totp-vault`，确认可以离线打开旧库。
+2. 将两个旧目录分别移到受保护的位置，保留原件。核对 `totp-vault` 是本项目独占的锁定账号，UID、GID 均在 100 至 999 之间，没有附加组。若其 HOME 是旧数据目录，用 `sudo usermod -d /nonexistent totp-vault` 更新账号设置，保留原 UID、GID 及 nologin 登录限制。
+3. 按上方步骤安装，先不要绑定新库。执行 `sudo systemctl stop totp-vault.service totp-vault-bootstrap.service`，将新建的空 data 和 keys 目录移到安全位置，保留新建的 storage-state 和 service-account。将旧库同一组文件恢复到持久路径，确认目录 700、文件 600，所有者和组均为 totp-vault。
+4. 执行 `sudo systemctl start totp-vault.service`，用原验证器核对记录。若出现意外的首次绑定提示，请停服务核对备份，不要继续配对。接近旧上限的库仍可导出、删除和缩小记录。认证状态可临时使文件达到 24 MiB 加 512 字节，旧版无法读取超过 24 MiB 的文件，回滚必须使用升级前匹配的备份。
 
 ## 第一次绑定和换手机
 
-1. 在可信主机私下读取密钥目录的 setup.txt。systemd 安装时可在已有的私人 SSH 终端运行 `sudo cat /etc/totp-vault/setup.txt`。**不要把输出发到聊天、工单或日志。**
+1. 在可信主机私下读取密钥目录的 setup.txt。Linux systemd 安装时可在已有的私人 SSH 终端运行 `sudo cat /home/hatch/.local/state/totp-vault/keys/setup.txt`。手动运行时则从传给 `-keys` 的目录读取。**不要把输出发到聊天、工单或日志。**
 2. 在网页输入 32 位配对码。手机上打开 Google Authenticator 等验证器，点加号扫码，或手动输入网页上的密钥。手动设置选择基于时间、SHA1、6 位、30 秒。
 3. **先把网页显示的新恢复码抄在纸上，放到安全处。** 勾选已保存，输入新验证器当前的六位码，5 分钟内完成。未确认时可用原配对码重新开始，只认最新的一次申请。
 4. 等下一轮验证码再操作。若反复提示无效，确认手机和主机自动校时。连续输错 5 次锁定 5 分钟，重启仍生效。
@@ -64,7 +82,7 @@ sudo systemctl is-active totp-vault
 - **新增**　填服务名和密码，可补充账号、网址和备注。支持浏览器本地随机生成 24 位密码。用六位码加密保存。
 - **查找**　输入当前码查看服务名和记录 ID，支持搜索。选中记录，再用下一轮码查看详情。可以复制单个字段。列表保留 3 分钟，详情 30 秒。切到后台会清理敏感界面，编辑中的内容可能丢失。建议使用另一台设备查看验证码。
 - **编辑或删除**　核对服务名和 ID 后用新码提交。删除没有回收站。按 Esc 或点「立即锁定」可清空当前页面。浏览器和系统剪贴板可能保留已复制的内容，请自行清理。
-- **迁移**　在 Google 密码管理器设置中导出 CSV。进入「导入与导出」，选 UTF-8 文件并用当前码导入。表头至少包含 url、username、password，支持 name、note、UTF-8 BOM、列换序、引号和多行备注。缺少服务名时用网址代替。仅跳过五个字段完全相同的记录，其他记录保留为独立项。坏行使整批取消，不会部分覆盖。每次最多 5 MiB、3,000 条，整库最多 10,000 条且加密文件不超过 24 MiB。
+- **迁移**　在 Google 密码管理器设置中导出 CSV。进入「导入与导出」，选 UTF-8 文件并用当前码导入。表头至少包含 url、username、password，支持 name、note、UTF-8 BOM、列换序、引号和多行备注。缺少服务名时用网址代替；若网址过长，则显示其主机名并保留完整网址。仅跳过五个字段完全相同的记录，其他记录保留为独立项。坏行使整批取消，不会部分覆盖。每次最多 5 MiB、3,000 条，整库最多 10,000 条。新增或扩大记录时，加密文件上限为 24 MiB 减 512 字节，预留空间用于认证状态。
 - **导出**　选择「导出 CSV」，勾选明文警告并输入当前码。会下载含全部记录的 passwords.csv，列为 `name,url,username,password,note`。Google 对网址、格式和数量有自己的限制，缺少有效网址的记录可能无法导入。超过 3,000 条需按 Google 限制分批迁移。
 
 **CSV 是明文。** 避免自动同步或备份下载目录，切勿用电子表格打开，字段可能被解释为公式。只交给可信的密码管理器，核对迁移成功后删除源文件和下载副本。不要发给助手。大文件或输入无效时，已验证的码仍会被消耗。
@@ -96,7 +114,9 @@ sudo systemctl is-active totp-vault
 
 系统服务可在主机正常重启后自动拉起。容器重建必须保留持久卷。将数据目录和密钥目录分别挂载到持久存储中，使用同一网络命名空间内的浏览器或私有隧道访问回环地址。进程作为容器入口运行时由容器平台负责重启。没有保留卷的空容器不会自行找回旧库。
 
-做备份时，先停服务，将 vault.enc 和 master.key 分别存到受保护的独立位置。未绑定时还需 setup.txt。请勿将密钥与数据库一起上传或放入 Git。恢复时先停服务，将同一组文件放回原路径，确保所有者为运行账号，Unix 目录权限 700、文件权限 600。systemd 主机恢复所有者为 totp-vault。重新执行 `sudo bash start.sh`，系统整体重装则先还原文件再执行 `sudo bash install.sh`。如只有一部分文件，服务会拒绝打开。两边都为空时会创建新库。旧快照会恢复当时的验证器、恢复码和计数状态，请确保备份可信且足够新。
+1. 先停止服务。在 `/home/hatch/.local/state/totp-vault/` 下，分别将 `data/vault.enc` 和 `keys/master.key` 加密备份到独立位置。未绑定时还需 `keys/setup.txt`。一并保护 root 的 `storage-state` 和 `service-account` 元数据。不要将任何备份放入 Git。
+2. 平台正常重置后，sysbootstrap 负责恢复单元。要手动重新核验并启动，执行 `sudo systemctl restart totp-vault-bootstrap.service totp-vault.service`。请通过 systemd 运行恢复流程，首次建库依赖它提供的私有挂载。引导服务检查文件、权限与账号，运行服务启动时验证已有库密文。如果单元丢失，确认持久目录和元数据完好后，从已核验的发行包重新执行安装器。
+3. 从备份恢复时先停两个单元，恢复同一批数据和元数据。确认 UID/GID 一致，服务目录 700、文件 600，两个元数据文件由 root 拥有且权限为 600。缺件时请保留剩余文件并找回匹配的副本。旧快照会回滚当时的验证器、恢复码和计数状态。
 
 ## 开发和发布
 
@@ -106,4 +126,6 @@ go test -race -count=1 -cover ./...
 bash release.sh
 ```
 
-发布脚本在 Linux 上使用 Go、tar、zip 和 sha256sum，生成 Linux、macOS、Windows 各 amd64 和 arm64 的压缩包。GitHub Actions 在 main 更新 VERSION 时先测试再创建 Release。发布包中包含第三方二维码库的许可证。测试仅使用临时目录和虚构数据。
+`node tests/web.cjs` 和 `node tests/integration.cjs` 使用 Playwright 和无头 Chromium 验证网页及 MCP。Linux 下的 `bash tests/restore.sh` 还需要 root、Bubblewrap、util-linux、合并的 /usr、可用的挂载和网络命名空间，以及已缓存的 Go 模块。该测试在隔离环境中模拟账号和程序丢失、建库中断与缺件拒绝。
+
+发布脚本在 Linux 上使用 Go、GNU tar、gzip、zip 和 sha256sum，生成 Linux、macOS、Windows 各 amd64 和 arm64 的压缩包。GitHub Actions 在 main 更新 VERSION 时先测试再创建 Release。发布包中包含第三方二维码库的许可证。测试仅使用临时目录和虚构数据。

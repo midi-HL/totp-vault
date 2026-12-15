@@ -138,6 +138,9 @@ func start() error {
 	home, homeErr := os.UserConfigDir()
 	root := filepath.Join(home, "totp-vault")
 	port := flag.Int("port", 17863, "local port")
+	initOnly := flag.Bool("init-only", false, "initialize or verify the vault without serving HTTP")
+	requireExisting := flag.Bool("require-existing", false, "fail instead of initializing missing vault files")
+	setupDisplay := flag.String("setup-display", "", "operator-visible path for the one-time pairing code")
 	data := flag.String("data", filepath.Join(root, "data"), "encrypted data directory")
 	keys := flag.String("keys", filepath.Join(root, "keys"), "key directory")
 	mcp := flag.Bool("mcp", false, "run the MCP stdio bridge")
@@ -147,24 +150,34 @@ func start() error {
 	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
 	if *mcp {
+		if *initOnly || *requireExisting {
+			return errors.New("-mcp cannot be combined with vault initialization flags")
+		}
 		return bridge(addr)
 	}
 	if homeErr != nil && (!filepath.IsAbs(*data) || !filepath.IsAbs(*keys)) {
 		return errors.New("no home directory, provide absolute -keys and -data paths")
+	}
+	v, err := openVault(*data, *keys, *requireExisting)
+	if err != nil {
+		return err
+	}
+	defer v.lock.Close()
+	if *initOnly {
+		return nil
 	}
 	l, err := net.Listen("tcp4", addr)
 	if err != nil {
 		return err
 	}
 	defer l.Close()
-	v, err := openVault(*data, *keys)
-	if err != nil {
-		return err
-	}
-	defer v.lock.Close()
 	fmt.Printf("TOTP Vault %s · http://%s/\n", version, addr)
 	if len(v.s.Secret) == 0 {
-		fmt.Println("Pairing code file:", filepath.Join(*keys, "setup.txt"))
+		display := *setupDisplay
+		if display == "" {
+			display = filepath.Join(*keys, "setup.txt")
+		}
+		fmt.Println("Pairing code file:", display)
 	}
 	srv := &http.Server{Handler: v.handler(addr), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
 	return srv.Serve(l)

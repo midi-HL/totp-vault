@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestMCPApproval(t *testing.T) {
@@ -74,14 +76,118 @@ func TestMCPApproval(t *testing.T) {
 }
 func TestMCPProtocol(t *testing.T) {
 	f := bound(t)
-	for _, method := range []string{"initialize", "ping", "tools/list", "tools/call"} {
-		b, _ := json.Marshal(object{"jsonrpc": "2.0", "id": 1, "method": method, "params": object{"name": "vault_list", "arguments": object{}}})
+	rpc := func(method string, params object) object {
+		t.Helper()
+		b, _ := json.Marshal(object{"jsonrpc": "2.0", "id": method, "method": method, "params": params})
 		res := f.rpc(b)
-		if res["result"] == nil {
+		if res["result"] == nil || string(res["id"].(json.RawMessage)) != `"`+method+`"` {
 			t.Fatal(method)
 		}
+		return res["result"].(object)
 	}
-	if len(f.jobs) != 1 || len(tools()) != 4 {
+	const protocol = "2025-11-25"
+	init := rpc("initialize", object{"protocolVersion": protocol, "capabilities": object{}, "clientInfo": object{"name": "test", "version": "1"}})
+	if init["protocolVersion"] != protocol {
+		t.Fatal("protocol negotiation")
+	}
+	if f.rpc([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)) != nil {
+		t.Fatal("notification must not receive a response")
+	}
+	rpc("ping", object{})
+	if len(rpc("tools/list", object{})["tools"].([]object)) != 4 {
+		t.Fatal("tool discovery")
+	}
+	out := rpc("tools/call", object{"name": "vault_list", "arguments": object{}})
+	if len(f.jobs) != 1 || out["isError"] != false {
 		t.Fatal("tool dispatch")
+	}
+}
+
+func TestMCPInvalidRequests(t *testing.T) {
+	f := bound(t)
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{`, -32700},
+		{`[]`, -32600},
+		{`{"jsonrpc":"2.0","id":null,"method":"ping"}`, -32600},
+		{`{"jsonrpc":"2.0","id":{},"method":"ping"}`, -32600},
+		{`{"jsonrpc":"2.0","id":1,"method":"other"}`, -32601},
+		{`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, -32602},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}`, -32602},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`, -32602},
+	} {
+		res := f.rpc([]byte(tc.body))
+		if e, ok := res["error"].(object); !ok || e["code"] != tc.code {
+			t.Errorf("unexpected response to %s", tc.body)
+		}
+	}
+	if _, err := f.call(call{"vault_list", json.RawMessage("null")}); err != errInput {
+		t.Fatal("null arguments")
+	}
+	if len(f.jobs) != 0 {
+		t.Fatal("invalid request scheduled a job")
+	}
+}
+
+func TestMCPDeadlineAndQueue(t *testing.T) {
+	f := bound(t)
+	var ref string
+	for range 16 {
+		a, err := f.call(call{Name: "vault_list"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref = a["reference"].(string)
+	}
+	if _, err := f.call(call{Name: "vault_list"}); err == nil {
+		t.Fatal("queue over capacity")
+	}
+	f.sec += 89
+	preview := f.must(request{Op: "preview", ID: ref})
+	if preview["remaining"] != 31 {
+		t.Fatal("preview extended deadline")
+	}
+	if p, err := f.preview(ref, f.clock().Add(30*time.Second+time.Millisecond)); err != nil || p["remaining"] != 1 {
+		t.Fatal("partial second should round up")
+	}
+	f.sec += 31
+	f.expect(request{Op: "preview", ID: ref}, errPending)
+	if _, err := f.call(call{Name: "vault_list"}); err != nil || len(f.jobs) != 1 {
+		t.Fatal("expired jobs still count toward queue limit")
+	}
+}
+
+func TestMCPConcurrentCollection(t *testing.T) {
+	f := bound(t)
+	a, err := f.call(call{Name: "vault_list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.do(request{Op: "approve", ID: a["reference"].(string)})
+	ticket := a["ticket"].(string)
+	results := make(chan error, 8)
+	var group sync.WaitGroup
+	for range cap(results) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			_, err := f.collect(ticket)
+			results <- err
+		}()
+	}
+	group.Wait()
+	close(results)
+	success := 0
+	for err := range results {
+		if err == nil {
+			success++
+		} else if err != errPending {
+			t.Fatal(err)
+		}
+	}
+	if success != 1 {
+		t.Fatalf("expected one collection, got %d", success)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base32"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,15 +18,16 @@ import (
 
 type fixture struct {
 	*vault
-	t     *testing.T
-	sec   int64
-	proof string
+	t        *testing.T
+	sec      int64
+	proof    string
+	recovery string
 }
 
 func fresh(t *testing.T) *fixture {
 	t.Helper()
 	root := t.TempDir()
-	v, err := openVault(filepath.Join(root, "data"), filepath.Join(root, "keys"))
+	v, err := openVault(filepath.Join(root, "data"), filepath.Join(root, "keys"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +44,7 @@ func fresh(t *testing.T) *fixture {
 func (f *fixture) clock() time.Time { return time.Unix(f.sec, 0) }
 func (f *fixture) restart() {
 	f.lock.Close()
-	v, err := openVault(f.data, f.keys)
+	v, err := openVault(f.data, f.keys, true)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -80,7 +82,11 @@ func (f *fixture) bind(proof string) string {
 	f.must(request{Op: "confirm", ID: a["id"].(string), Code: otp(sec, f.sec/30)})
 	return a["recovery"].(string)
 }
-func bound(t *testing.T) *fixture { f := fresh(t); f.bind(f.proof); return f }
+func bound(t *testing.T) *fixture {
+	f := fresh(t)
+	f.recovery = f.bind(f.proof)
+	return f
+}
 
 var sample = record{"Example-test", "https://example.test", "test-user", "FAKE-only,\"x", "note\n第二行"}
 
@@ -88,6 +94,234 @@ func TestRFC6238(t *testing.T) {
 	// Published RFC test vector, truncated to six digits.
 	if otp([]byte("12345678901234567890"), 59/30) != "287082" {
 		t.Fatal("RFC vector")
+	}
+}
+
+func TestRandomFailuresFailClosed(t *testing.T) {
+	old := secureRandomRead
+	secureRandomRead = func([]byte) (int, error) { return 0, errors.New("random source unavailable") }
+	t.Cleanup(func() { secureRandomRead = old })
+
+	if _, err := randomBytes(32); !errors.Is(err, errStorage) {
+		t.Fatalf("randomBytes error = %v, want errStorage", err)
+	}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("token returned a value when secure entropy failed")
+			}
+		}()
+		if got := token(); got != "" {
+			t.Fatalf("token unexpectedly returned %q", got)
+		}
+	}()
+
+	root := t.TempDir()
+	data, keys := filepath.Join(root, "data"), filepath.Join(root, "keys")
+	if _, err := openVault(data, keys, false); !errors.Is(err, errStorage) {
+		t.Fatalf("openVault error = %v, want errStorage", err)
+	}
+	for _, path := range []string{
+		filepath.Join(keys, "master.key"),
+		filepath.Join(keys, "setup.txt"),
+		filepath.Join(data, "vault.enc"),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("entropy failure left secret state at %q: %v", path, err)
+		}
+	}
+
+	secureRandomRead = old
+	f := bound(t)
+	for failAt := 1; failAt <= 3; failAt++ {
+		readCount := 0
+		secureRandomRead = func(b []byte) (int, error) {
+			readCount++
+			if readCount == failAt {
+				return 0, errors.New("random source unavailable")
+			}
+			return old(b)
+		}
+		pendingBefore := f.pending
+		stepBefore := f.s.LastStep
+		if _, err := f.run(request{Op: "begin", Proof: f.recovery}); !errors.Is(err, errStorage) {
+			t.Fatalf("begin entropy step %d error = %v, want errStorage", failAt, err)
+		}
+		if f.pending != pendingBefore || f.s.LastStep != stepBefore {
+			t.Fatalf("failed entropy step %d changed pending pairing or verification state", failAt)
+		}
+	}
+}
+
+func TestRandomBytesCompletesShortReads(t *testing.T) {
+	old := secureRandomRead
+	t.Cleanup(func() { secureRandomRead = old })
+	offset := 0
+	secureRandomRead = func(p []byte) (int, error) {
+		if offset >= 32 {
+			return 0, errors.New("unexpected extra entropy read")
+		}
+		p[0] = byte(offset + 1)
+		offset++
+		return 1, nil
+	}
+	got, err := randomBytes(32)
+	if err != nil {
+		t.Fatalf("short entropy reads failed: %v", err)
+	}
+	for i, value := range got {
+		if value != byte(i+1) {
+			t.Fatalf("byte %d = %d, want %d", i, value, i+1)
+		}
+	}
+}
+
+func TestRecoveryConfirmationCannotReuseConsumedStep(t *testing.T) {
+	f := bound(t)
+	recovery := f.recovery
+	f.do(request{Op: "add", Record: sample})
+
+	pairing, err := f.run(request{Op: "begin", Proof: recovery})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := base32.StdEncoding.DecodeString(pairing["secret"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameStep := request{Op: "confirm", ID: pairing["id"].(string), Code: otp(secret, f.sec/30)}
+	f.expect(sameStep, errUsed)
+	if f.pending == nil {
+		t.Fatal("replayed confirmation discarded the pending pairing")
+	}
+
+	f.sec += 30
+	sameStep.Code = otp(secret, f.sec/30)
+	f.must(sameStep)
+}
+
+func capacityFixture(t *testing.T, f *fixture) (state, record) {
+	t.Helper()
+	large := record{
+		Name:     "quota-test",
+		Password: strings.Repeat("p", 4096),
+		Note:     strings.Repeat("n", 16384),
+	}
+	next := f.s
+	next.Items = []sealed{}
+	base, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	example, err := json.Marshal(f.seal(strings.Repeat("A", 32), large))
+	if err != nil {
+		t.Fatal(err)
+	}
+	available := maxVault - stateHeadroom - f.envelope.Overhead() - len(base) + 1
+	count := available / (len(example) + 1)
+	if count <= 0 || count >= maxItems {
+		t.Fatalf("capacity fixture count out of range: %d", count)
+	}
+	next.Items = make([]sealed, 0, count)
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("%032d", i)
+		next.Items = append(next.Items, f.seal(id, large))
+	}
+	encoded, err := json.Marshal(next)
+	if err != nil || len(encoded)+f.envelope.Overhead() > maxVault-stateHeadroom {
+		t.Fatalf("near-capacity fixture exceeds limit: bytes=%d err=%v", len(encoded), err)
+	}
+	if len(next.Items) == 0 || len(next.Items) >= maxItems {
+		t.Fatalf("failed to construct near-capacity fixture (%d items)", len(next.Items))
+	}
+	return next, large
+}
+
+func TestOverflowConsumesCodeBeforeReturningSizeError(t *testing.T) {
+	f := bound(t)
+	next, large := capacityFixture(t, f)
+	if err := f.save(next); err != nil {
+		t.Fatalf("near-capacity fixture rejected: %v", err)
+	}
+	before := len(f.s.Items)
+	req := request{Op: "add", Record: large, Code: f.next()}
+	if _, err := f.run(req); !errors.Is(err, errSize) {
+		t.Fatalf("add error = %v, want errSize", err)
+	}
+	if !strings.Contains(errSize.Error(), "验证码已使用") {
+		t.Fatal("capacity error does not tell the user that the code was consumed")
+	}
+	if len(f.s.Items) != before || f.s.LastStep != f.sec/30 {
+		t.Fatal("oversized add partially changed data or failed to consume its code")
+	}
+	f.restart()
+	f.expect(req, errUsed)
+}
+
+func TestLegacyCapacityAllowsAuthenticationAndReduction(t *testing.T) {
+	f := bound(t)
+	legacy, _ := capacityFixture(t, f)
+	legacy.Failures = 4
+	// v1.0.0 accepted a 24 MiB envelope. Pad the last valid record to
+	// within one base64 block of that limit, without using the new save rule.
+	id := token()
+	last := record{Name: "legacy-last", Password: "fixture-only"}
+	base, _ := json.Marshal(legacy)
+	entry, _ := json.Marshal(f.seal(id, last))
+	free := maxVault - f.envelope.Overhead() - len(base) - len(entry) - 1
+	last.Note = strings.Repeat("z", free/4*3)
+	legacy.Items = append(legacy.Items, f.seal(id, last))
+	raw, err := json.Marshal(legacy)
+	if err != nil || !last.valid() {
+		t.Fatal("invalid legacy fixture")
+	}
+	db := f.envelope.Seal(nil, nil, raw, []byte("vault-v1"))
+	if len(db) > maxVault || len(db) <= maxVault-4 {
+		t.Fatalf("unexpected legacy size: %d", len(db))
+	}
+	path := filepath.Join(f.data, "vault.enc")
+	if err := atomicFile(path, db); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	f.sec += 30
+	f.expect(request{Op: "list", Code: "bad"}, errLocked)
+	if info, err := os.Stat(path); err != nil || info.Size() <= maxVault {
+		t.Fatal("lock timestamp should need extra space")
+	}
+	f.restart()
+	f.expect(request{Op: "export", Code: f.current()}, errLocked)
+	f.sec += 300
+	out := f.must(request{Op: "export", Code: f.current()})
+	if out["count"] != len(legacy.Items) || !strings.Contains(out["csv"].(string), last.Name) {
+		t.Fatal("legacy CSV export was incomplete")
+	}
+	f.expect(request{Op: "export", Code: f.current()}, errUsed)
+	last.Note = last.Note[12:]
+	f.do(request{Op: "update", ID: id, Record: last})
+	larger := last
+	larger.Note += "more"
+	f.expect(request{Op: "update", ID: id, Record: larger, Code: f.next()}, errSize)
+	f.do(request{Op: "delete", ID: id})
+	if len(f.s.Items) != len(legacy.Items)-1 {
+		t.Fatal("failed to shrink legacy vault")
+	}
+}
+
+func TestLockFileMustStayPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file mode bits are not the Windows ACL")
+	}
+	f := bound(t)
+	path := filepath.Join(f.data, "vault.lock")
+	if err := f.lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openVault(f.data, f.keys, true); !errors.Is(err, errStorage) {
+		t.Fatalf("openVault with a public lock file returned %v, want errStorage", err)
 	}
 }
 func TestPairRebindAndReplay(t *testing.T) {
@@ -122,7 +356,7 @@ func TestPairRebindAndReplay(t *testing.T) {
 }
 func TestCRUDAndEncryption(t *testing.T) {
 	f := bound(t)
-	if _, err := openVault(f.data, f.keys); err == nil {
+	if _, err := openVault(f.data, f.keys, true); err == nil {
 		t.Fatal("second writer")
 	}
 	id := f.do(request{Op: "add", Record: sample})["id"].(string)
@@ -169,7 +403,7 @@ func TestCRUDAndEncryption(t *testing.T) {
 	if os.WriteFile(dbPath, b, 0600) != nil {
 		t.Fatal("test write")
 	}
-	if _, err := openVault(f.data, f.keys); err == nil {
+	if _, err := openVault(f.data, f.keys, true); err == nil {
 		t.Fatal("damaged file accepted")
 	}
 }
@@ -236,6 +470,86 @@ func TestGoogleCSV(t *testing.T) {
 		if _, err := parseCSV(bad); err == nil {
 			t.Fatal("bad CSV")
 		}
+	}
+}
+
+func TestGoogleCSVLimits(t *testing.T) {
+	const header = "url,username,password\n"
+	const line = "https://example.test/,demo,fake-only\n"
+	full := header + strings.Repeat(line, maxCSVRows)
+	rows, err := parseCSV(full)
+	if err != nil || len(rows) != maxCSVRows {
+		t.Fatal("exact row limit")
+	}
+	for _, data := range []string{full + line, strings.Repeat("x", maxCSV+1)} {
+		if _, err := parseCSV(data); err != errCSVSize {
+			t.Fatal("over-limit file should prompt splitting")
+		}
+	}
+	longURL := "https://example.test/" + strings.Repeat("x", maxNameBytes)
+	rows, err = parseCSV(header + longURL + ",user,fake-only\n")
+	if err != nil || rows[0].URL != longURL || rows[0].Name != "example.test" {
+		t.Fatal("missing name on long login URL")
+	}
+	if _, err := parseCSV(header + line + "https://example.test/,invalid\n"); err == nil || !strings.Contains(err.Error(), "第 2 条") {
+		t.Fatal("row number missing")
+	}
+}
+
+func TestRequireExistingDoesNotInitialize(t *testing.T) {
+	root := t.TempDir()
+	data, keys := filepath.Join(root, "data"), filepath.Join(root, "keys")
+	for _, dir := range []string{data, keys} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v, err := openVault(data, keys, true); err != errStorage {
+		if v != nil {
+			v.lock.Close()
+		}
+		t.Fatal("empty vault should not open in existing-only mode")
+	}
+	for _, dir := range []string{data, keys} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatal("existing-only mode should leave empty directories untouched")
+		}
+	}
+}
+
+func TestIncompleteRestore(t *testing.T) {
+	for _, missing := range []string{"vault.enc", "master.key", "setup.txt", "both"} {
+		t.Run(missing, func(t *testing.T) {
+			f := fresh(t)
+			f.lock.Close()
+			dir := map[string]string{"vault.enc": f.data, "master.key": f.keys, "setup.txt": f.keys}
+			for name, path := range dir {
+				if name == missing || missing == "both" && name != "setup.txt" {
+					if err := os.Rename(filepath.Join(path, name), filepath.Join(path, name+".away")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if v, err := openVault(f.data, f.keys, false); err != errStorage {
+				if v != nil {
+					v.lock.Close()
+				}
+				t.Fatal("incomplete vault should not open")
+			}
+			for name, path := range dir {
+				p := filepath.Join(path, name)
+				if _, err := os.Stat(p + ".away"); err == nil {
+					if _, err := os.Stat(p); !os.IsNotExist(err) {
+						t.Fatal("missing file was re-created")
+					}
+					if err := os.Rename(p+".away", p); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.restart()
+			f.bind(f.proof)
+		})
 	}
 }
 func TestHTTPBoundary(t *testing.T) {

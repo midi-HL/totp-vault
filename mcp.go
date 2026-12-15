@@ -35,11 +35,18 @@ func (v *vault) schedule(q request) (object, error) {
 	if v.jobs == nil {
 		v.jobs = map[string]*job{}
 	}
+	// A delayed timer (e.g. after resuming from sleep) must not occupy a slot.
+	now := v.now()
+	for ref, j := range v.jobs {
+		if !now.Before(j.expires) {
+			delete(v.jobs, ref)
+		}
+	}
 	if len(v.jobs) >= 16 {
 		return nil, errors.New("请求较多，请稍后再试")
 	}
 	ref := token()[:12]
-	j := &job{action: q, ticket: token(), expires: v.now().Add(2 * time.Minute)}
+	j := &job{action: q, ticket: token(), expires: now.Add(2 * time.Minute)}
 	v.jobs[ref] = j
 	v.expire(ref, j, 2*time.Minute)
 	return object{"reference": ref, "ticket": j.ticket, "instructions": "Show only the reference to the user. They must approve this exact action in the vault web page within 120 seconds. Never ask for their TOTP. Then call vault_collect once with the ticket within 30 seconds of approval."}, nil
@@ -67,7 +74,8 @@ func (v *vault) preview(ref string, now time.Time) (object, error) {
 	if j == nil {
 		return nil, errPending
 	}
-	return object{"action": j.action.Op, "id": j.action.ID, "name": j.action.Record.Name}, nil
+	seconds := (j.expires.Sub(now) + time.Second - 1) / time.Second
+	return object{"action": j.action.Op, "id": j.action.ID, "name": j.action.Record.Name, "remaining": int(seconds)}, nil
 }
 func (v *vault) approve(ref string, now time.Time) (object, error) {
 	j := v.find(ref, now)
@@ -126,6 +134,9 @@ type call struct {
 
 func (v *vault) call(c call) (object, error) {
 	a := c.Arguments
+	if len(a) != 0 && !jsonObject(a) {
+		return nil, errInput
+	}
 	switch c.Name {
 	case "vault_list":
 		var empty struct{}
@@ -159,6 +170,22 @@ func (v *vault) call(c call) (object, error) {
 		return nil, errInput
 	}
 }
+
+// The JSON decoder treats null as a no-op when decoding into a struct.
+// MCP parameters and tool arguments, when provided, must be objects.
+func jsonObject(raw []byte) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 0 && raw[0] == '{'
+}
+
+func validRPCID(id json.RawMessage) bool {
+	if len(id) == 0 || id[0] == '"' {
+		return true // A notification, or a string request ID.
+	}
+	var number int64
+	return id[0] != 'n' && json.Unmarshal(id, &number) == nil
+}
+
 func (v *vault) rpc(body []byte) object {
 	var req struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -169,9 +196,12 @@ func (v *vault) rpc(body []byte) object {
 	fail := func(code int, msg string) object {
 		return object{"jsonrpc": "2.0", "id": req.ID, "error": object{"code": code, "message": msg}}
 	}
-	if json.Unmarshal(body, &req) != nil {
-		req.ID = nil
+	if !json.Valid(body) {
 		return fail(-32700, "Parse error")
+	}
+	if json.Unmarshal(body, &req) != nil || !validRPCID(req.ID) {
+		req.ID = nil
+		return fail(-32600, "Invalid request")
 	}
 	if req.JSONRPC != "2.0" || req.Method == "" {
 		return fail(-32600, "Invalid request")
@@ -179,13 +209,18 @@ func (v *vault) rpc(body []byte) object {
 	if req.ID == nil {
 		return nil
 	}
+	if len(req.Params) != 0 && !jsonObject(req.Params) {
+		return fail(-32602, "Invalid params")
+	}
 	var result object
 	switch req.Method {
 	case "initialize":
 		var init struct {
 			Version string `json:"protocolVersion"`
 		}
-		json.Unmarshal(req.Params, &init)
+		if json.Unmarshal(req.Params, &init) != nil || init.Version == "" {
+			return fail(-32602, "Invalid params")
+		}
 		switch init.Version {
 		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
 		default:
@@ -198,7 +233,7 @@ func (v *vault) rpc(body []byte) object {
 		result = object{"tools": tools()}
 	case "tools/call":
 		var c call
-		if json.Unmarshal(req.Params, &c) != nil {
+		if json.Unmarshal(req.Params, &c) != nil || c.Name == "" {
 			return fail(-32602, "Invalid params")
 		}
 		out, err := v.call(c)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -12,12 +13,17 @@ import (
 
 const maxItems = 10000
 const maxCSV = 5 << 20
+const maxCSVRows = 3000
 
 var columns = []string{"name", "url", "username", "password", "note"}
 var errCSV = errors.New("请选择 UTF-8 的 Google 密码 CSV，须含 url、username、password 列")
+var errCSVSize = errors.New("单次导入最多 5 MiB、3,000 条，请分批导入")
 
 func parseCSV(data string) ([]record, error) {
-	if len(data) > maxCSV || !utf8.ValidString(data) {
+	if len(data) > maxCSV {
+		return nil, errCSVSize
+	}
+	if !utf8.ValidString(data) {
 		return nil, errCSV
 	}
 	rd := csv.NewReader(strings.NewReader(strings.TrimPrefix(data, "\ufeff")))
@@ -44,8 +50,11 @@ func parseCSV(data string) ([]record, error) {
 		if err == io.EOF {
 			break
 		}
-		if err != nil || len(records) >= 3000 {
-			return nil, errCSV
+		if len(records) >= maxCSVRows {
+			return nil, errCSVSize
+		}
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 条记录的 CSV 格式无效，未导入任何记录", len(records)+1)
 		}
 		get := func(key string) string {
 			if i, ok := index[key]; ok {
@@ -56,6 +65,13 @@ func parseCSV(data string) ([]record, error) {
 		r := record{get("name"), get("url"), get("username"), get("password"), get("note")}
 		if strings.TrimSpace(r.Name) == "" {
 			r.Name = r.URL
+			// Chrome may export long login URLs without a display name.
+			// Keep the complete URL and use its host if it exceeds the name limit.
+			if len(r.Name) > maxNameBytes {
+				if u, err := url.Parse(r.URL); err == nil && u.Hostname() != "" {
+					r.Name = u.Hostname()
+				}
+			}
 		}
 		if !r.valid() {
 			return nil, fmt.Errorf("第 %d 条记录内容无效，未导入任何记录", len(records)+1)
@@ -63,7 +79,7 @@ func parseCSV(data string) ([]record, error) {
 		records = append(records, r)
 	}
 	if len(records) == 0 {
-		return nil, errCSV
+		return nil, errors.New("文件中没有可导入的记录")
 	}
 	return records, nil
 }

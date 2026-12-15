@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha1" // RFC 6238, interoperable with Google Authenticator
 	"crypto/sha256"
 	"crypto/subtle"
@@ -22,6 +21,9 @@ import (
 )
 
 type object = map[string]any
+
+const maxNameBytes = 512
+
 type record struct {
 	Name     string `json:"name"`
 	URL      string `json:"url"`
@@ -84,16 +86,28 @@ func (v *vault) begin(proof string, now time.Time) (object, error) {
 	if !hmac.Equal(hash[:], v.s.Proof[:]) {
 		return nil, v.fail(now)
 	}
-	secret := make([]byte, 20)
-	rand.Read(secret)
+	secret, err := randomBytes(20)
+	if err != nil {
+		return nil, err
+	}
 	text := base32.StdEncoding.EncodeToString(secret)
 	uri := "otpauth://totp/TOTP%20Vault:Local?secret=" + text + "&issuer=TOTP%20Vault&algorithm=SHA1&digits=6&period=30"
 	png, err := qrcode.Encode(uri, qrcode.Medium, 256)
 	if err != nil {
+		clear(secret)
 		return nil, errStorage
 	}
-	recovery := token()
-	p := &pairing{token(), secret, sha256.Sum256([]byte(recovery)), now.Add(5 * time.Minute)}
+	recovery, err := randomToken()
+	if err != nil {
+		clear(secret)
+		return nil, err
+	}
+	id, err := randomToken()
+	if err != nil {
+		clear(secret)
+		return nil, err
+	}
+	p := &pairing{id, secret, sha256.Sum256([]byte(recovery)), now.Add(5 * time.Minute)}
 	v.pending = p
 	return object{"id": p.id, "secret": text, "qr": base64.StdEncoding.EncodeToString(png), "recovery": recovery}, nil
 }
@@ -103,6 +117,9 @@ func (v *vault) confirm(q request, now time.Time) (object, error) {
 		return nil, errPending
 	}
 	step := now.Unix() / 30
+	if len(v.s.Secret) != 0 && step <= v.s.LastStep {
+		return nil, errUsed
+	}
 	if !validCode(p.secret, step, q.Code) {
 		return nil, v.fail(now)
 	}
@@ -117,7 +134,7 @@ func (v *vault) confirm(q request, now time.Time) (object, error) {
 	return object{"bound": true}, nil
 }
 func (r record) valid() bool {
-	return strings.TrimSpace(r.Name) != "" && r.Password != "" && len(r.Name) <= 512 && len(r.Username) <= 2048 && len(r.Password) <= 4096 && len(r.URL) <= 4096 && len(r.Note) <= 16384 &&
+	return strings.TrimSpace(r.Name) != "" && r.Password != "" && len(r.Name) <= maxNameBytes && len(r.Username) <= 2048 && len(r.Password) <= 4096 && len(r.URL) <= 4096 && len(r.Note) <= 16384 &&
 		!strings.ContainsAny(r.Name+r.URL+r.Username+r.Password, "\x00\r\n") && !strings.ContainsRune(r.Note, 0) && utf8.ValidString(r.Name+r.URL+r.Username+r.Password+r.Note)
 }
 

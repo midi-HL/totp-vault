@@ -1,23 +1,42 @@
 [Unit]
 Description=TOTP Vault local password manager
 After=local-fs.target
+RequiresMountsFor=/home/hatch/.local/state/totp-vault/data /home/hatch/.local/state/totp-vault/keys
+AssertPathIsMountPoint=/home/hatch
+After=totp-vault-bootstrap.service
+Requires=totp-vault-bootstrap.service
+AssertPathIsDirectory=/home/hatch/.local/state/totp-vault/data
+AssertPathIsDirectory=/home/hatch/.local/state/totp-vault/keys
 
 [Service]
+Type=simple
 User=totp-vault
 Group=totp-vault
-ExecStart=/usr/local/lib/totp-vault/totp-vault -data /var/lib/totp-vault -keys /etc/totp-vault -port 17863
+ExecStart=/usr/local/lib/totp-vault/totp-vault -require-existing -data /var/lib/totp-vault -keys /etc/totp-vault -setup-display /home/hatch/.local/state/totp-vault/keys/setup.txt -port 17863
 Restart=on-failure
 RestartSec=5
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=tmpfs
+BindPaths=/home/hatch/.local/state/totp-vault/data:/var/lib/totp-vault
+BindPaths=/home/hatch/.local/state/totp-vault/keys:/etc/totp-vault
 ReadWritePaths=/etc/totp-vault /var/lib/totp-vault
 PrivateDevices=true
+PrivateIPC=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_UNIX
 CapabilityBoundingSet=
 LimitCORE=0

@@ -9,10 +9,11 @@ const icon = name => '<svg class="icon" aria-hidden="true"><use href="#'+name+'"
 const card = body => '<div class="card">'+body+'</div>';
 const heading = (title,desc) => '<h1>'+title+'</h1><p>'+desc+'</p>';
 const submit = label => '<button class="primary full" type="submit">'+label+icon('next')+'</button>';
-const gate = label => '<div class="gate"><div class="row"><label for="code">验证器六位码</label><span class="timer"></span></div><input class="otp" type="text" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" maxlength="6" required id="code" placeholder="000000"></div>'+submit(label);
+const gate = label => '<div class="gate"><div class="row"><label for="code">验证器六位码</label><span class="timer" aria-live="off"></span></div><input class="otp" type="text" inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code" maxlength="6" required id="code" placeholder="000000"></div>'+submit(label);
+const continueButton = label => '<span class="timer" aria-live="off" hidden></span>'+submit(label);
 const form = body => '<form autocomplete="off">'+body+'</form>';
 const errorBox = '<p role="alert" class="error" hidden></p>';
-let state, delta=0, epoch=0, deadline=0, sensitive=false, names=[], listUntil=0;
+let state, delta=0, epoch=0, refreshID=0, deadline=0, sensitive=false, names=[], listUntil=0;
 function render(tab,html,seconds=0){
   epoch++;
   sensitive=seconds>0;
@@ -28,17 +29,25 @@ function render(tab,html,seconds=0){
 function tick(){
   const now=Date.now();
   if(listUntil && now>=listUntil){names=[];listUntil=0;if($('#list')){home();return}}
-  if(deadline && now>=deadline){lock();return}
+  if(deadline && now>=deadline){
+    const expiredRequest=!!$('#target');
+    lock();
+    if(expiredRequest)toast('请求已过期，请让助手重新申请');
+    return;
+  }
   const remaining=$('#remaining');
   if(remaining)remaining.textContent=Math.ceil((deadline-now)/1000);
-  const timer=$('.timer');
-  if(!timer || !state || !$("#code"))return;
+  const f=$('form'), timer=f?.querySelector('.timer');
+  if(!timer || !state)return;
   const t=Math.floor((now+delta)/1000);
   const blocked=state.time+state.locked-t;
-  const used=state.used && Math.floor(t/30)<=Math.floor(state.time/30);
+  const hasCode=!!$('#code');
+  const used=hasCode && state.used && Math.floor(t/30)<=Math.floor(state.time/30);
   const sec=30-(t%30);
-  timer.innerHTML=icon('clock')+(blocked>0?'锁定 '+blocked+' 秒':used?'下个码还有 '+sec+' 秒':sec+' 秒后换码');
-  $('button[type=submit]').disabled=blocked>0||used||$('form').dataset.busy==='1';
+  timer.hidden=!hasCode && blocked<=0;
+  const text=blocked>0?'锁定 '+blocked+' 秒':used?'下个码还有 '+sec+' 秒':sec+' 秒后换码';
+  if(!timer.hidden && timer.textContent!==text)timer.innerHTML=icon('clock')+text;
+  f.querySelector('button[type=submit]').disabled=blocked>0||used||f.dataset.busy==='1';
 }
 function lock(){
   names=[];listUntil=0;
@@ -46,14 +55,19 @@ function lock(){
 }
 async function api(op,args={}){
   const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Vault':'1'},body:JSON.stringify({...args,op}),cache:'no-store',credentials:'omit',redirect:'error'});
-  const a=await r.json();
+  if(r.status===503)throw new Error('密码库繁忙，请稍后重试');
+  const a=await r.json().catch(()=>{throw new Error('服务响应异常，请刷新并核对操作结果')});
   if(!r.ok)throw new Error(a.error||'操作失败，请稍后重试');
   return a;
 }
 async function refresh(){
-  state=await api('status');
+  const id=++refreshID;
+  const next=await api('status');
+  if(id!==refreshID)return;
+  const changed=!state || state.bound!==next.bound;
+  state=next;
   delta=state.time*1000-Date.now();
-  tick();
+  if(changed)lock();else tick();
 }
 function showError(err){
   const p=$('.error');
@@ -69,22 +83,22 @@ function onForm(op,args,done){
   const f=$('form'),current=epoch;
   f.onsubmit=async event=>{
     event.preventDefault();
-    if(f.dataset.busy==='1')return;
+    if(f.dataset.busy==='1'||document.hidden)return;
     f.dataset.busy='1';$('button[type=submit]').disabled=true;
     $('.error').hidden=true;
     try{
       const values=await args();
-      if(current!==epoch)return;
+      if(current!==epoch||document.hidden)return;
       if($('#code')){values.code=$('#code').value;$('#code').value=''}
       const a=await api(op,values);
-      if(current!==epoch)return;
+      if(current!==epoch||document.hidden)return;
       if(values.code){state.used=true;state.time=Math.floor((Date.now()+delta)/1000)}
       done(a,values);
     }catch(err){if(current===epoch)showError(err)}
     finally{
       f.dataset.busy='0';
-      if(current===epoch)$('button[type=submit]').disabled=false;
       try{await refresh()}catch{if(current===epoch)showError(new Error('连接中断，请刷新并核对操作结果'))}
+      if(current===epoch)tick();
     }
   };
 }
@@ -95,7 +109,7 @@ function setup(recover){
   render('shield',card('<div class="stamp">'+icon('shield')+'安全设置</div>'+heading(title,desc)+
     '<div class="steps"><span>01 核对身份</span><i></i>02 扫码与备份<i></i>03 验证</div>'+
     form('<label>'+label+'<input id="proof" type="password" autocomplete="off" required maxlength="64" placeholder="粘贴 32 位'+label+'"></label>'+
-    (recover?'':'<p class="note">在运行服务的主机上，从密钥目录的 <code>setup.txt</code> 读取配对码。请勿分享配对码。</p>')+submit('继续'))));
+    (recover?'':'<p class="note">在运行服务的主机上，从密钥目录的 <code>setup.txt</code> 读取配对码。请勿分享配对码。</p>')+continueButton('继续'))));
   onForm('begin',()=>({proof:$('#proof').value}),a=>pair(a,recover));
 }
 function pair(a,recover){
@@ -112,12 +126,12 @@ function home(){
   render('vault',heading('我的密码库','服务名、账号、密码和备注均加密保存。')+
     card('<div class="stamp">'+icon('lock')+'已锁定</div><h2>查看服务列表</h2><p>列表只显示服务名，三分钟后隐藏。查看单条记录需要新的六位码。</p>'+form(gate('验证并查看列表'))+
     '<div class="actions"><button id="new">新增记录</button><button id="import">从 Google 导入</button></div>'));
-  $('#new').onclick=()=>editor();$('#import').onclick=transfer;
+  $('#new').onclick=()=>editor();$('#import').onclick=()=>transfer();
   onForm('list',()=>({}),a=>{
     names=a.items;listUntil=Date.now()+180000;
     if(names.length){list();return}
     render('vault',heading('我的密码库','还没有记录。')+card('<div class="actions"><button id="new">新增第一条</button><button id="import">从 Google 导入</button></div>'));
-    $('#new').onclick=()=>editor();$('#import').onclick=transfer;
+    $('#new').onclick=()=>editor();$('#import').onclick=()=>transfer();
   });
 }
 function list(){
@@ -157,7 +171,7 @@ function removeRecord(n){
 const labels={name:'服务名',url:'网址',username:'账号',password:'密码',note:'备注'};
 function detail(n,r){
   render('vault',heading('记录详情','复制后的内容会留在系统剪贴板，请及时清理。')+
-    card('<div class="timer">'+icon('clock')+'<span id="remaining"></span>秒后隐藏</div><div id="fields"></div>'+
+    card('<div class="timer" aria-live="off">'+icon('clock')+'<span id="remaining"></span>秒后隐藏</div><div id="fields"></div>'+
     '<div class="actions"><button id="edit">编辑</button><button id="back">隐藏并返回</button><button class="danger" id="delete">删除</button></div>'),30);
   for(const [k,label] of Object.entries(labels)){
     const el=document.createElement('div');el.className='field';
@@ -202,16 +216,18 @@ function transfer(exporting=false){
     onForm('import',async()=>{
       const f=$('#file').files[0];
       if(f.size>5242880)throw new Error('请拆分为小于 5 MiB 的文件');
-      return {csv:new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer())};
+      const bytes=await f.arrayBuffer();
+      try{return {csv:new TextDecoder('utf-8',{fatal:true}).decode(bytes)}}
+      catch{throw new Error('文件编码无效，请选择 UTF-8 格式的 CSV 文件')}
     },a=>{lock();toast('已导入 '+a.added+' 条，跳过 '+a.skipped+' 条重复记录')});
   }
 }
 function assistant(){
   render('assistant',heading('助手请求','只批准你亲自发起的操作。请勿向助手发送六位码或恢复码。')+
-    card(form('<label>助手提供的请求编号<input id="ref" required maxlength="12" placeholder="12 位字母和数字" autocomplete="off"></label>'+submit('核对请求'))));
+    card(form('<label>助手提供的请求编号<input id="ref" required maxlength="12" placeholder="12 位字母和数字" autocomplete="off"></label>'+continueButton('核对请求'))));
   onForm('preview',()=>({id:$('#ref').value.trim().toUpperCase()}),(a,q)=>{
     const label={list:'发送所有服务名和记录 ID',get:'发送一条记录的全部明文',add:'添加助手提供的一条记录'}[a.action];
-    render('assistant',heading('确认授权给助手',label)+card('<p class="value" id="target"></p><p class="warn">核对请求编号、操作和目标。助手可能把结果保存到对话或日志中。授权后 30 秒内可领取一次。</p>'+form(gate('仅批准这一次'))+'<button class="full" id="cancel">取消</button>'),120);
+    render('assistant',heading('确认授权给助手',label)+card('<p class="value" id="target"></p><p class="timer" aria-live="off">'+icon('clock')+'请求将在 <span id="remaining"></span> 秒后过期</p><p class="warn">核对请求编号、操作和目标。助手可能把结果保存到对话或日志中。授权后 30 秒内可领取一次。</p>'+form(gate('仅批准这一次'))+'<button class="full" id="cancel">取消</button>'),a.remaining);
     $('#target').textContent='请求编号 '+q.id+(a.id?'\n记录 ID '+a.id:'')+(a.name?'\n新增服务名 '+a.name:'');
     $('#cancel').onclick=lock;
     onForm('approve',()=>q,()=>{lock();toast('已批准，请让助手在 30 秒内领取')});
@@ -229,11 +245,12 @@ for(const [id,label,action] of tabs){
 }
 $('#clear').onclick=lock;
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden && (sensitive||names.length||$('#code')?.value))lock();
+  // Invalidate in-flight forms, too. A response can arrive after the code field was emptied.
+  if(document.hidden && state && (sensitive||names.length||$('#proof')?.value||$('#code')?.value||$('form')?.dataset.busy==='1'))lock();
   else if(!document.hidden)refresh().catch(()=>toast('无法连接本机服务'));
 });
 window.addEventListener('pagehide',()=>{if(state)lock()});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 window.addEventListener('keydown',e=>{if(e.key==='Escape'&&state)lock()});
 setInterval(tick,500);
-refresh().then(lock).catch(()=>{panel.textContent='未能连接本机密码库，请检查服务并刷新页面。'});
+refresh().catch(()=>{if(!state)panel.textContent='未能连接本机密码库，请检查服务并刷新页面。'});

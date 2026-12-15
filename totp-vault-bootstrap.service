@@ -1,0 +1,39 @@
+[Unit]
+Description=Restore TOTP Vault from persistent home storage
+After=local-fs.target
+Before=totp-vault.service
+RequiresMountsFor=/home/hatch/.local/state/totp-vault
+AssertPathIsMountPoint=/home/hatch
+
+[Service]
+Type=oneshot
+ExecStart=/home/hatch/.local/state/totp-vault/system/restore-service.sh
+RemainAfterExit=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+# The one-shot trusted restore helper recreates the locked system identity,
+# installs the runtime binary, then initializes only a marked empty vault.
+ReadWritePaths=/etc /usr/local/lib /home/hatch/.local/state/totp-vault
+BindPaths=/home/hatch/.local/state/totp-vault/data:/run/totp-vault-init-data
+BindPaths=/home/hatch/.local/state/totp-vault/keys:/run/totp-vault-init-keys
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETUID
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
