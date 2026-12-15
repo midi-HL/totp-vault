@@ -1,0 +1,26 @@
+# Local instructions, private handover, traces
+/TASK.md
+/RESULT.md
+/DONE.md
+/prompt.txt
+/codex-out*
+*.log
+# Local state and exports
+/data/
+/keys/
+*.key
+*.db
+*.enc
+*.csv
+*.pem
+setup.txt
+.env*
+*.bak
+# Build output
+/bin/
+/dist/
+/totp-vault
+*.exe
+*.test
+coverage.*
+.DS_Store
