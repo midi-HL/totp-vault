@@ -32,12 +32,21 @@ type record struct {
 	Note     string `json:"note"`
 }
 type request struct {
-	Op     string `json:"op"`
-	Code   string `json:"code"`
-	ID     string `json:"id"`
-	Proof  string `json:"proof"`
-	Record record `json:"record"`
-	CSV    string `json:"csv"`
+	Op         string   `json:"op"`
+	Code       string   `json:"code"`
+	ID         string   `json:"id"`
+	Proof      string   `json:"proof"`
+	Record     record   `json:"record"`
+	CSV        string   `json:"csv"`
+	CSVs       []string `json:"csvs"`
+	CSVRows    []record `json:"-"`
+	CSVIssues  []string `json:"-"`
+	CSVInvalid int      `json:"-"`
+	CSVFiles   int      `json:"-"`
+	IDs        []string `json:"-"`
+	Purpose    string   `json:"purpose"`
+	Response   string   `json:"response"`
+	Session    string   `json:"-"`
 }
 type pairing struct {
 	id       string
@@ -53,6 +62,8 @@ var (
 	errMissing = errors.New("找不到这条记录")
 	errInput   = errors.New("请检查输入、必填字段和长度")
 	errPending = errors.New("请求不存在、已完成或已过期")
+	errSession = errors.New("登录已过期，请重新输入验证器六位码")
+	errChanged = errors.New("账号记录已变化，请让助手重新申请后再批准")
 )
 
 func otp(secret []byte, step int64) string {
@@ -129,13 +140,70 @@ func (v *vault) confirm(q request, now time.Time) (object, error) {
 	}
 	v.pending = nil
 	clear(v.jobs)
+	clear(v.sessions)
 	// Even if unlink fails, the original setup proof is no longer accepted.
 	os.Remove(filepath.Join(v.keys, "setup.txt"))
 	return object{"bound": true}, nil
 }
 func (r record) valid() bool {
-	return strings.TrimSpace(r.Name) != "" && r.Password != "" && len(r.Name) <= maxNameBytes && len(r.Username) <= 2048 && len(r.Password) <= 4096 && len(r.URL) <= 4096 && len(r.Note) <= 16384 &&
-		!strings.ContainsAny(r.Name+r.URL+r.Username+r.Password, "\x00\r\n") && !strings.ContainsRune(r.Note, 0) && utf8.ValidString(r.Name+r.URL+r.Username+r.Password+r.Note)
+	return strings.TrimSpace(r.Name) != "" && r.Password != "" && len(r.Name) <= maxNameBytes && !strings.ContainsAny(r.Name+r.URL+r.Username+r.Password, "\x00\r\n") && !strings.ContainsRune(r.Note, 0) && utf8.ValidString(r.Name+r.URL+r.Username+r.Password+r.Note)
+}
+
+func (v *vault) sessionKey(token string) ([32]byte, bool) {
+	if len(token) < 32 || len(token) > 64 {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256([]byte(token)), true
+}
+
+func (v *vault) sessionValid(token string, now time.Time, touch bool) bool {
+	key, ok := v.sessionKey(token)
+	if !ok {
+		return false
+	}
+	if v.sessions == nil {
+		return false
+	}
+	s, ok := v.sessions[key]
+	if !ok || !now.Before(s.idleExpiry) || !now.Before(s.absoluteExpiry) {
+		delete(v.sessions, key)
+		return false
+	}
+	if touch {
+		s.idleExpiry = now.Add(sessionIdle)
+		if s.absoluteExpiry.Before(s.idleExpiry) {
+			s.idleExpiry = s.absoluteExpiry
+		}
+		v.sessions[key] = s
+	}
+	return true
+}
+
+func (v *vault) newSession(now time.Time) (string, error) {
+	if v.sessions == nil {
+		v.sessions = make(map[[32]byte]webSession)
+	}
+	for key, s := range v.sessions {
+		if !now.Before(s.idleExpiry) || !now.Before(s.absoluteExpiry) {
+			delete(v.sessions, key)
+		}
+	}
+	if len(v.sessions) >= 128 {
+		return "", errors.New("登录会话较多，请稍后再试")
+	}
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	key, _ := v.sessionKey(token)
+	v.sessions[key] = webSession{now.Add(sessionIdle), now.Add(sessionAbsolute)}
+	return token, nil
+}
+
+func (v *vault) endSession(token string) {
+	if key, ok := v.sessionKey(token); ok {
+		delete(v.sessions, key)
+	}
 }
 
 func (v *vault) run(q request) (object, error) {
@@ -147,7 +215,32 @@ func (v *vault) run(q request) (object, error) {
 	now := v.now()
 	step := now.Unix() / 30
 	if q.Op == "status" {
-		return object{"bound": len(v.s.Secret) != 0, "time": now.Unix(), "locked": max(0, v.s.Until-now.Unix()), "used": step <= v.s.LastStep}, nil
+		// Status polling must not keep an idle browser session alive.
+		return object{"bound": len(v.s.Secret) != 0, "authenticated": v.sessionValid(q.Session, now, false), "time": now.Unix(), "locked": max(0, v.s.Until-now.Unix()), "used": step <= v.s.LastStep}, nil
+	}
+	if q.Op == "login" || q.Op == "touch" || q.Op == "logout" || q.Op == "requests" || q.Op == "allow" || q.Op == "deny" || q.Op == "ask" || q.Op == "list" || q.Op == "get" || q.Op == "add" || q.Op == "update" || q.Op == "delete" || q.Op == "import" || q.Op == "export" || q.Op == "get_all" {
+		// Background refresh of the request queue is read-only and must not
+		// extend an idle login. Other authenticated user operations do.
+		touch := q.Op != "requests"
+		if q.Op != "login" && v.sessionValid(q.Session, now, touch) {
+			switch q.Op {
+			case "touch":
+				return object{"authenticated": true}, nil
+			case "logout":
+				v.endSession(q.Session)
+				return object{"loggedOut": true}, nil
+			case "requests":
+				return v.pendingRequests(now)
+			case "allow":
+				return v.allow(q.ID, now)
+			case "deny":
+				return v.deny(q.ID, now)
+			case "ask":
+				return v.ask(q.ID, q.Response, now)
+			default:
+				return v.execute(q)
+			}
+		}
 	}
 	if now.Unix() < v.s.Until {
 		return nil, errLocked
@@ -159,12 +252,15 @@ func (v *vault) run(q request) (object, error) {
 		return v.confirm(q, now)
 	case "preview":
 		return v.preview(q.ID, now)
-	case "approve", "list", "get", "add", "update", "delete", "import", "export":
+	case "login", "touch", "logout", "approve", "requests", "allow", "deny", "ask", "list", "get", "add", "update", "delete", "import", "export", "get_all":
 	default:
 		return nil, errInput
 	}
 	if len(v.s.Secret) == 0 {
 		return nil, errDenied
+	}
+	if q.Code == "" {
+		return nil, errSession
 	}
 	if step <= v.s.LastStep {
 		return nil, errUsed
@@ -172,11 +268,19 @@ func (v *vault) run(q request) (object, error) {
 	if !validCode(v.s.Secret, step, q.Code) {
 		return nil, v.fail(now)
 	}
-	// Persist consumption before decrypting anything, even on a read or a later error.
+	// Persist one-time-code consumption before returning a session or touching
+	// decrypted data, so replay protection remains effective across restarts.
 	next := v.s
 	next.Failures, next.Until, next.LastStep = 0, 0, step
 	if err := v.save(next); err != nil {
 		return nil, err
+	}
+	if q.Op == "login" {
+		token, err := v.newSession(now)
+		if err != nil {
+			return nil, err
+		}
+		return object{"session": token, "expiresIn": int(sessionIdle.Seconds())}, nil
 	}
 	if q.Op == "approve" {
 		return v.approve(q.ID, now)
@@ -190,14 +294,54 @@ func (v *vault) execute(q request) (object, error) {
 	switch q.Op {
 	case "list":
 		names := make([]object, 0, len(next.Items))
-		for _, s := range next.Items {
+		selected := next.Items
+		if q.IDs != nil {
+			byID := make(map[string]sealed, len(next.Items))
+			for _, item := range next.Items {
+				byID[item.ID] = item
+			}
+			selected = make([]sealed, 0, len(q.IDs))
+			for _, id := range q.IDs {
+				item, ok := byID[id]
+				if !ok {
+					return nil, errMissing
+				}
+				selected = append(selected, item)
+			}
+		}
+		for _, s := range selected {
 			r, err := v.reveal(s)
 			if err != nil {
 				return nil, err
 			}
-			names = append(names, object{"id": s.ID, "name": r.Name})
+			names = append(names, object{"id": s.ID, "name": r.Name, "username": r.Username})
 		}
 		return object{"items": names}, nil
+	case "get_all":
+		items := make([]object, 0, len(next.Items))
+		selected := next.Items
+		if q.IDs != nil {
+			byID := make(map[string]sealed, len(next.Items))
+			for _, item := range next.Items {
+				byID[item.ID] = item
+			}
+			selected = make([]sealed, 0, len(q.IDs))
+			for _, id := range q.IDs {
+				item, ok := byID[id]
+				if !ok {
+					return nil, errMissing
+				}
+				selected = append(selected, item)
+			}
+		}
+		for _, s := range selected {
+			r, err := v.reveal(s)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, object{"id": s.ID, "record": r})
+		}
+		return object{"items": items}, nil
 	case "get", "update", "delete":
 		i := slices.IndexFunc(next.Items, func(s sealed) bool { return s.ID == q.ID })
 		if i < 0 {
@@ -224,13 +368,16 @@ func (v *vault) execute(q request) (object, error) {
 		if !q.Record.valid() {
 			return nil, errInput
 		}
-		if len(next.Items) >= maxItems {
-			return nil, errSize
-		}
 		id := token()
 		next.Items = append(slices.Clip(next.Items), v.seal(id, q.Record))
 		return object{"id": id}, v.save(next)
 	case "import":
+		if q.CSVFiles > 0 {
+			return v.importCSVRecords(q.CSVRows, q.CSVIssues, q.CSVInvalid, q.CSVFiles)
+		}
+		if len(q.CSVs) > 0 {
+			return v.importCSVFiles(q.CSVs)
+		}
 		return v.importCSV(q.CSV)
 	case "export":
 		return v.exportCSV()

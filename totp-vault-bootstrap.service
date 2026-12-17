@@ -11,8 +11,10 @@ ExecStart=/home/hatch/.local/state/totp-vault/system/restore-service.sh
 RemainAfterExit=yes
 UMask=0077
 NoNewPrivileges=yes
-ProtectSystem=full
 ProtectHome=read-only
+# Use an explicit read-only root so account updates work inside /etc on
+# the platform's overlay filesystem.
+ReadOnlyPaths=/
 # The one-shot trusted restore helper recreates the locked system identity,
 # installs the runtime binary, then initializes only a marked empty vault.
 ReadWritePaths=/etc /usr/local/lib /home/hatch/.local/state/totp-vault

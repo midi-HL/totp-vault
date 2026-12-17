@@ -72,7 +72,7 @@ func (v *vault) handler(addr string) http.Handler {
 			w.Write(data)
 			return
 		}
-		if path != "/api" && path != "/mcp" {
+		if path != "/api" && path != "/import" && path != "/mcp" {
 			w.WriteHeader(404)
 			return
 		}
@@ -81,7 +81,7 @@ func (v *vault) handler(addr string) http.Handler {
 			return
 		}
 		media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if media != "application/json" || path == "/api" && (origin != "http://"+addr || r.Header.Get("X-Vault") != "1") || path == "/mcp" && (origin != "" || r.Header.Get("Sec-Fetch-Site") != "") {
+		if path == "/api" && (media != "application/json" || origin != "http://"+addr || r.Header.Get("X-Vault") != "1") || path == "/import" && (media != "multipart/form-data" || origin != "http://"+addr || r.Header.Get("X-Vault") != "1") || path == "/mcp" && (media != "application/json" || origin != "" || r.Header.Get("Sec-Fetch-Site") != "") {
 			w.WriteHeader(403)
 			return
 		}
@@ -92,11 +92,13 @@ func (v *vault) handler(addr string) http.Handler {
 			w.WriteHeader(503)
 			return
 		}
-		limit := int64(128 << 10)
-		if path == "/api" {
-			limit = 12 << 20
+		if path == "/import" {
+			v.importHandler(w, r)
+			return
 		}
-		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		var b []byte
+		var err error
+		b, err = io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
 		if err != nil {
 			respond(w, 413, object{"error": "请求过大或不完整"})
 			return
@@ -115,6 +117,9 @@ func (v *vault) handler(addr string) http.Handler {
 			respond(w, 400, object{"error": errInput.Error()})
 			return
 		}
+		if cookie, cookieErr := r.Cookie("tv_session"); cookieErr == nil {
+			q.Session = cookie.Value
+		}
 		out, err := v.run(q)
 		if err != nil {
 			status := 400
@@ -125,14 +130,114 @@ func (v *vault) handler(addr string) http.Handler {
 				status = 429
 			case errUsed:
 				status = 409
+			case errChanged:
+				status = 409
 			case errStorage:
 				status = 500
+			}
+			if errors.Is(err, errSession) {
+				status = 401
 			}
 			respond(w, status, object{"error": err.Error()})
 			return
 		}
+		if q.Op == "logout" {
+			w.Header().Add("Set-Cookie", (&http.Cookie{Name: "tv_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1}).String())
+		} else if q.Op == "login" {
+			if token, ok := out["session"].(string); ok {
+				w.Header().Add("Set-Cookie", (&http.Cookie{Name: "tv_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionIdle.Seconds())}).String())
+				delete(out, "session")
+			}
+		} else if q.Session != "" && q.Op != "status" && q.Op != "requests" {
+			w.Header().Add("Set-Cookie", (&http.Cookie{Name: "tv_session", Value: q.Session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionIdle.Seconds())}).String())
+		}
 		respond(w, 200, out)
 	})
+}
+
+func apiErrorStatus(err error) int {
+	status := 400
+	switch err {
+	case errDenied:
+		status = 401
+	case errLocked:
+		status = 429
+	case errUsed:
+		status = 409
+	case errChanged:
+		status = 409
+	case errStorage:
+		status = 500
+	}
+	if errors.Is(err, errSession) {
+		status = 401
+	}
+	return status
+}
+
+// importHandler accepts multipart CSV files without an application-level
+// body-size cap. It checks the session before parsing, then validates every
+// file before the vault transaction is committed.
+func (v *vault) importHandler(w http.ResponseWriter, r *http.Request) {
+	var q request
+	if cookie, err := r.Cookie("tv_session"); err == nil {
+		q.Session = cookie.Value
+	}
+	if _, err := v.run(request{Op: "touch", Session: q.Session}); err != nil {
+		respond(w, apiErrorStatus(err), object{"error": err.Error()})
+		return
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		respond(w, 400, object{"error": "上传内容格式无效"})
+		return
+	}
+	var rows []record
+	var issues []string
+	invalid, fileCount := 0, 0
+	for {
+		part, nextErr := mr.NextPart()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			respond(w, 400, object{"error": "上传内容不完整"})
+			return
+		}
+		if part.FormName() != "files" || part.FileName() == "" {
+			part.Close()
+			respond(w, 400, object{"error": "请选择一个或多个 CSV 文件"})
+			return
+		}
+		fileCount++
+		fileRows, fileIssues, fileInvalid, parseErr := parseCSVRows(part)
+		part.Close()
+		if parseErr != nil && !errors.Is(parseErr, errNoRows) {
+			respond(w, 400, object{"error": fmt.Sprintf("第 %d 个文件：%v，本次没有导入", fileCount, parseErr)})
+			return
+		}
+		rows = append(rows, fileRows...)
+		invalid += fileInvalid
+		for _, issue := range fileIssues {
+			if len(issues) < 20 {
+				issues = append(issues, fmt.Sprintf("文件 %d：%s", fileCount, issue))
+			}
+		}
+	}
+	if fileCount == 0 {
+		respond(w, 400, object{"error": "请选择一个或多个 CSV 文件"})
+		return
+	}
+	q.Op, q.CSVRows, q.CSVIssues, q.CSVInvalid, q.CSVFiles = "import", rows, issues, invalid, fileCount
+	out, err := v.run(q)
+	if err != nil {
+		respond(w, apiErrorStatus(err), object{"error": err.Error()})
+		return
+	}
+	if q.Session != "" {
+		w.Header().Add("Set-Cookie", (&http.Cookie{Name: "tv_session", Value: q.Session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionIdle.Seconds())}).String())
+	}
+	respond(w, 200, out)
 }
 func start() error {
 	home, homeErr := os.UserConfigDir()
@@ -179,7 +284,7 @@ func start() error {
 		}
 		fmt.Println("Pairing code file:", display)
 	}
-	srv := &http.Server{Handler: v.handler(addr), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
+	srv := &http.Server{Handler: v.handler(addr), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Minute, WriteTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
 	return srv.Serve(l)
 }
 func main() {

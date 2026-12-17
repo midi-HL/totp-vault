@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -200,111 +202,20 @@ func TestRecoveryConfirmationCannotReuseConsumedStep(t *testing.T) {
 	f.must(sameStep)
 }
 
-func capacityFixture(t *testing.T, f *fixture) (state, record) {
-	t.Helper()
-	large := record{
-		Name:     "quota-test",
-		Password: strings.Repeat("p", 4096),
-		Note:     strings.Repeat("n", 16384),
-	}
+func TestMoreThanTenThousandRecordsPersist(t *testing.T) {
+	f := bound(t)
 	next := f.s
-	next.Items = []sealed{}
-	base, err := json.Marshal(next)
-	if err != nil {
-		t.Fatal(err)
+	next.Items = make([]sealed, 0, 10005)
+	for i := range 10005 {
+		r := record{Name: fmt.Sprintf("service-%d", i), Username: fmt.Sprintf("user-%d", i), Password: "fake-only"}
+		next.Items = append(next.Items, f.seal(token(), r))
 	}
-	example, err := json.Marshal(f.seal(strings.Repeat("A", 32), large))
-	if err != nil {
-		t.Fatal(err)
-	}
-	available := maxVault - stateHeadroom - f.envelope.Overhead() - len(base) + 1
-	count := available / (len(example) + 1)
-	if count <= 0 || count >= maxItems {
-		t.Fatalf("capacity fixture count out of range: %d", count)
-	}
-	next.Items = make([]sealed, 0, count)
-	for i := 0; i < count; i++ {
-		id := fmt.Sprintf("%032d", i)
-		next.Items = append(next.Items, f.seal(id, large))
-	}
-	encoded, err := json.Marshal(next)
-	if err != nil || len(encoded)+f.envelope.Overhead() > maxVault-stateHeadroom {
-		t.Fatalf("near-capacity fixture exceeds limit: bytes=%d err=%v", len(encoded), err)
-	}
-	if len(next.Items) == 0 || len(next.Items) >= maxItems {
-		t.Fatalf("failed to construct near-capacity fixture (%d items)", len(next.Items))
-	}
-	return next, large
-}
-
-func TestOverflowConsumesCodeBeforeReturningSizeError(t *testing.T) {
-	f := bound(t)
-	next, large := capacityFixture(t, f)
 	if err := f.save(next); err != nil {
-		t.Fatalf("near-capacity fixture rejected: %v", err)
-	}
-	before := len(f.s.Items)
-	req := request{Op: "add", Record: large, Code: f.next()}
-	if _, err := f.run(req); !errors.Is(err, errSize) {
-		t.Fatalf("add error = %v, want errSize", err)
-	}
-	if !strings.Contains(errSize.Error(), "验证码已使用") {
-		t.Fatal("capacity error does not tell the user that the code was consumed")
-	}
-	if len(f.s.Items) != before || f.s.LastStep != f.sec/30 {
-		t.Fatal("oversized add partially changed data or failed to consume its code")
+		t.Fatalf("save large record set: %v", err)
 	}
 	f.restart()
-	f.expect(req, errUsed)
-}
-
-func TestLegacyCapacityAllowsAuthenticationAndReduction(t *testing.T) {
-	f := bound(t)
-	legacy, _ := capacityFixture(t, f)
-	legacy.Failures = 4
-	// v1.0.0 accepted a 24 MiB envelope. Pad the last valid record to
-	// within one base64 block of that limit, without using the new save rule.
-	id := token()
-	last := record{Name: "legacy-last", Password: "fixture-only"}
-	base, _ := json.Marshal(legacy)
-	entry, _ := json.Marshal(f.seal(id, last))
-	free := maxVault - f.envelope.Overhead() - len(base) - len(entry) - 1
-	last.Note = strings.Repeat("z", free/4*3)
-	legacy.Items = append(legacy.Items, f.seal(id, last))
-	raw, err := json.Marshal(legacy)
-	if err != nil || !last.valid() {
-		t.Fatal("invalid legacy fixture")
-	}
-	db := f.envelope.Seal(nil, nil, raw, []byte("vault-v1"))
-	if len(db) > maxVault || len(db) <= maxVault-4 {
-		t.Fatalf("unexpected legacy size: %d", len(db))
-	}
-	path := filepath.Join(f.data, "vault.enc")
-	if err := atomicFile(path, db); err != nil {
-		t.Fatal(err)
-	}
-	f.restart()
-	f.sec += 30
-	f.expect(request{Op: "list", Code: "bad"}, errLocked)
-	if info, err := os.Stat(path); err != nil || info.Size() <= maxVault {
-		t.Fatal("lock timestamp should need extra space")
-	}
-	f.restart()
-	f.expect(request{Op: "export", Code: f.current()}, errLocked)
-	f.sec += 300
-	out := f.must(request{Op: "export", Code: f.current()})
-	if out["count"] != len(legacy.Items) || !strings.Contains(out["csv"].(string), last.Name) {
-		t.Fatal("legacy CSV export was incomplete")
-	}
-	f.expect(request{Op: "export", Code: f.current()}, errUsed)
-	last.Note = last.Note[12:]
-	f.do(request{Op: "update", ID: id, Record: last})
-	larger := last
-	larger.Note += "more"
-	f.expect(request{Op: "update", ID: id, Record: larger, Code: f.next()}, errSize)
-	f.do(request{Op: "delete", ID: id})
-	if len(f.s.Items) != len(legacy.Items)-1 {
-		t.Fatal("failed to shrink legacy vault")
+	if len(f.s.Items) != 10005 {
+		t.Fatalf("loaded %d records", len(f.s.Items))
 	}
 }
 
@@ -378,7 +289,7 @@ func TestCRUDAndEncryption(t *testing.T) {
 	}
 	f.restart()
 	bList, _ := json.Marshal(f.do(request{Op: "list"}))
-	if !bytes.Contains(bList, []byte(id)) || bytes.Contains(bList, []byte(sample.Username)) || bytes.Contains(bList, []byte("password")) {
+	if !bytes.Contains(bList, []byte(id)) || !bytes.Contains(bList, []byte(sample.Username)) || bytes.Contains(bList, []byte(sample.Password)) {
 		t.Fatal("list scope")
 	}
 	q := request{Op: "get", ID: id, Code: f.current()}
@@ -446,17 +357,19 @@ func TestConcurrentConsumption(t *testing.T) {
 		t.Fatal("not exactly one")
 	}
 }
-func TestGoogleCSV(t *testing.T) {
+func TestGoogleCSVAndMultipleFiles(t *testing.T) {
 	f := bound(t)
-	csv := "\ufeffusername,password,url,name,note,extra\r\nuser,\"P,word\",https://example.test,示例,\"a\r\nb\",x\r\n"
-	q := request{Op: "import", CSV: csv}
-	if f.do(q)["added"] != 1 || f.do(q)["skipped"] != 1 {
-		t.Fatal("deduplication")
+	first := "\ufeffusername,password,url,name,note,extra\r\nuser,\"P,word\",https://example.test,示例,\"a\r\nb\",x\r\n"
+	if out := f.do(request{Op: "import", CSV: first}); out["added"] != 1 || out["duplicates"] != 0 {
+		t.Fatalf("first import: %#v", out)
 	}
-	q.CSV += "test,ok,https://example2.test,second,n,a\nbad,,u,s,n,a\n"
-	q.Code = f.next()
-	if _, err := f.run(q); err == nil || len(f.s.Items) != 1 {
-		t.Fatal("partial import")
+	files := []string{
+		"url,username,password,name,note\nhttps://EXAMPLE.test/,user,new-password,别名,another note\nhttps://example2.test,second,fake-only,Second,\n",
+		"name,url,username,password,note\nThird,https://example3.test,third,fake-only,\n",
+	}
+	out := f.do(request{Op: "import", CSVs: files})
+	if out["added"] != 2 || out["duplicates"] != 1 || out["files"] != 2 || len(f.s.Items) != 3 {
+		t.Fatalf("multi-file import: %#v, items=%d", out, len(f.s.Items))
 	}
 	data := f.do(request{Op: "export"})["csv"].(string)
 	if !strings.HasPrefix(data, "name,url,username,password,note\n") {
@@ -464,35 +377,49 @@ func TestGoogleCSV(t *testing.T) {
 	}
 	rows, err := parseCSV(data)
 	if err != nil || rows[0] != (record{"示例", "https://example.test", "user", "P,word", "a\nb"}) {
-		t.Fatal("round trip")
+		t.Fatalf("round trip: %#v, %v", rows, err)
 	}
-	for _, bad := range []string{"name,username,password\na,b,c", "url,username,password,password\na,b,c,d", "url,username,password\n\xff,b,c"} {
+	for _, bad := range []string{"name,username\na,b", "url,username,password,password\na,b,c,d", "url,username,password\n\xff,b,c"} {
 		if _, err := parseCSV(bad); err == nil {
-			t.Fatal("bad CSV")
+			t.Fatalf("expected invalid csv error for %q", bad)
 		}
 	}
 }
 
-func TestGoogleCSVLimits(t *testing.T) {
-	const header = "url,username,password\n"
-	const line = "https://example.test/,demo,fake-only\n"
-	full := header + strings.Repeat(line, maxCSVRows)
-	rows, err := parseCSV(full)
-	if err != nil || len(rows) != maxCSVRows {
-		t.Fatal("exact row limit")
+func TestImportDedupIsConservativeForCaseSensitiveAndBlankAccounts(t *testing.T) {
+	f := bound(t)
+	first := "url,username,password,name,note\nhttps://EXAMPLE.test/a,User,fake,First,\nhttps://example.test/b,user,fake,Second,\nhttps://blank.test,,fake,Blank 1,\n"
+	out := f.do(request{Op: "import", CSV: first})
+	if out["added"] != 3 {
+		t.Fatalf("initial import: %#v", out)
 	}
-	for _, data := range []string{full + line, strings.Repeat("x", maxCSV+1)} {
-		if _, err := parseCSV(data); err != errCSVSize {
-			t.Fatal("over-limit file should prompt splitting")
+	second := "url,username,password,name,note\nhttps://example.test/,User,new,Alias,\nhttps://example.test/,USER,new,Alias,\nhttps://blank.test,,new,Blank 2,\n"
+	out = f.do(request{Op: "import", CSV: second})
+	if out["added"] != 2 || out["duplicates"] != 1 || len(f.s.Items) != 5 {
+		t.Fatalf("import discarded distinct case-sensitive or blank accounts: %#v, total=%d", out, len(f.s.Items))
+	}
+}
+
+func TestChromeCSVRowFiftyAndNoArbitraryFileLimit(t *testing.T) {
+	const header = "name,url,username,password,note\n"
+	var b strings.Builder
+	b.WriteString(header)
+	for i := range 5005 {
+		if i == 49 {
+			// Chrome exports may omit optional columns for an individual row.
+			b.WriteString("Service 50,https://fifty.example.test,user-50,fake-only\n")
+			continue
 		}
+		fmt.Fprintf(&b, "Service %d,https://example.test/%d,user-%d,fake-only,\n", i, i, i)
 	}
-	longURL := "https://example.test/" + strings.Repeat("x", maxNameBytes)
-	rows, err = parseCSV(header + longURL + ",user,fake-only\n")
-	if err != nil || rows[0].URL != longURL || rows[0].Name != "example.test" {
-		t.Fatal("missing name on long login URL")
+	rows, err := parseCSV(b.String())
+	if err != nil || len(rows) != 5005 || rows[49].Name != "Service 50" {
+		t.Fatalf("Chrome CSV row 50: rows=%d err=%v", len(rows), err)
 	}
-	if _, err := parseCSV(header + line + "https://example.test/,invalid\n"); err == nil || !strings.Contains(err.Error(), "第 2 条") {
-		t.Fatal("row number missing")
+	large := header + "Large,https://large.example.test,user,fake-only," + strings.Repeat("x", 6<<20) + "\n"
+	rows, err = parseCSV(large)
+	if err != nil || len(rows) != 1 || len(rows[0].Note) != 6<<20 {
+		t.Fatalf("large CSV rejected: rows=%d err=%v", len(rows), err)
 	}
 }
 
@@ -582,5 +509,162 @@ func TestHTTPBoundary(t *testing.T) {
 		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") == "" {
 			t.Fatalf("HTTP %s got %d, want %d", tc.path, w.Code, tc.status)
 		}
+	}
+}
+
+func TestAuthenticatedSessionRemovesRepeatedTOTPAndExpires(t *testing.T) {
+	f := bound(t)
+	id := f.do(request{Op: "add", Record: sample})["id"].(string)
+	f.expect(request{Op: "list"}, errSession)
+	login := f.do(request{Op: "login"})
+	session := login["session"].(string)
+	if len(session) != 32 || login["expiresIn"] != int(sessionIdle.Seconds()) {
+		t.Fatal("bad session token or idle expiry")
+	}
+	listed := f.must(request{Op: "list", Session: session})["items"].([]object)
+	if len(listed) != 1 || listed[0]["id"] != id || listed[0]["username"] != sample.Username {
+		t.Fatalf("session list: %#v", listed)
+	}
+	got := f.must(request{Op: "get", ID: id, Session: session})["record"]
+	if got != sample {
+		t.Fatal("session should allow read without another code")
+	}
+	f.sec += int64((14 * time.Minute) / time.Second)
+	if len(f.must(request{Op: "requests", Session: session})["items"].([]object)) != 0 {
+		t.Fatal("empty request queue")
+	}
+	if f.must(request{Op: "status", Session: session})["authenticated"] != true {
+		t.Fatal("session expired before idle timeout")
+	}
+	f.sec += int64(time.Minute / time.Second)
+	if f.must(request{Op: "status", Session: session})["authenticated"] != false {
+		t.Fatal("background status or request polling extended the idle timeout")
+	}
+
+	session = f.do(request{Op: "login"})["session"].(string)
+	f.sec += int64((14 * time.Minute) / time.Second)
+	f.must(request{Op: "list", Session: session})
+	f.sec += int64((14 * time.Minute) / time.Second)
+	if f.must(request{Op: "status", Session: session})["authenticated"] != true {
+		t.Fatal("interactive use did not extend the idle timeout")
+	}
+	f.sec += int64((2 * time.Minute) / time.Second)
+	if f.must(request{Op: "status", Session: session})["authenticated"] != false {
+		t.Fatal("session remained valid past the last interactive use")
+	}
+	session = f.do(request{Op: "login"})["session"].(string)
+	if f.must(request{Op: "logout", Session: session})["loggedOut"] != true {
+		t.Fatal("logout failed")
+	}
+	if f.must(request{Op: "status", Session: session})["authenticated"] != false {
+		t.Fatal("logout left a valid session")
+	}
+}
+
+func TestSessionHasAnAbsoluteExpiry(t *testing.T) {
+	f := bound(t)
+	session := f.do(request{Op: "login"})["session"].(string)
+	f.sec += int64((sessionAbsolute + time.Second) / time.Second)
+	if f.must(request{Op: "status", Session: session})["authenticated"] != false {
+		t.Fatal("session exceeded its absolute expiry")
+	}
+}
+
+func TestHTTPLoginCookieAndMultipleFilesWithoutRepeatCode(t *testing.T) {
+	f := bound(t)
+	addr := "127.0.0.1:17863"
+	h := f.handler(addr)
+	post := func(body string, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "http://"+addr+"/api", strings.NewReader(body))
+		r.Host = addr
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", origin)
+		r.Header.Set("X-Vault", "1")
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	var sessionCookie *http.Cookie
+	upload := func(files ...string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		for i, content := range files {
+			part, err := writer.CreateFormFile("files", fmt.Sprintf("%d.csv", i+1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "http://"+addr+"/import", &body)
+		r.Host = addr
+		r.Header.Set("Content-Type", writer.FormDataContentType())
+		r.Header.Set("Origin", "http://"+addr)
+		r.Header.Set("X-Vault", "1")
+		if sessionCookie != nil {
+			r.AddCookie(sessionCookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	// upload closes over the cookie after the login response is received.
+	badOrigin := post(`{"op":"status"}`, nil, "http://evil.example")
+	if badOrigin.Code != 403 {
+		t.Fatalf("CSRF origin accepted: %d", badOrigin.Code)
+	}
+	code := f.next()
+	login := post(`{"op":"login","code":"`+code+`"}`, nil, "http://"+addr)
+	if login.Code != 200 {
+		t.Fatalf("login status %d body %s", login.Code, login.Body.String())
+	}
+	cookies := login.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != "tv_session" || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("session cookie attributes: %#v", cookies)
+	}
+	if strings.Contains(login.Body.String(), cookies[0].Value) {
+		t.Fatal("session token leaked into response body")
+	}
+	sessionCookie = cookies[0]
+	large := "Large," + "https://large.example," + "user-large,fake-only," + strings.Repeat("x", 6<<20) + "\n"
+	imported := upload("url,username,password,name,note\nhttps://one.example,u,fake,One,\n", "url,username,password,name,note\nhttps://two.example,v,fake,Two,\n", "name,url,username,password,note\n"+large)
+	if imported.Code != 200 {
+		t.Fatalf("import without repeated OTP: %d %s", imported.Code, imported.Body.String())
+	}
+	var result object
+	if json.Unmarshal(imported.Body.Bytes(), &result) != nil || result["added"] != float64(3) || result["files"] != float64(3) {
+		t.Fatalf("multi file result %#v", result)
+	}
+	foundLarge := false
+	for _, item := range f.s.Items {
+		r, err := f.reveal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Name == "Large" {
+			foundLarge = len(r.Note) == 6<<20
+		}
+	}
+	if !foundLarge {
+		t.Fatal("large multipart CSV field was not preserved")
+	}
+	list := post(`{"op":"list"}`, cookies[0], "http://"+addr)
+	if list.Code != 200 || !strings.Contains(list.Body.String(), "One") {
+		t.Fatalf("authenticated list %d: %s", list.Code, list.Body.String())
+	}
+	logout := post(`{"op":"logout"}`, cookies[0], "http://"+addr)
+	if logout.Code != 200 || len(logout.Result().Cookies()) == 0 || logout.Result().Cookies()[0].MaxAge >= 0 {
+		t.Fatal("logout cookie not cleared")
+	}
+	unauth := post(`{"op":"list"}`, cookies[0], "http://"+addr)
+	if unauth.Code != 401 {
+		t.Fatalf("logged-out cookie accepted: %d", unauth.Code)
 	}
 }

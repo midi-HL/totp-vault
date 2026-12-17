@@ -19,15 +19,7 @@ import (
 	"time"
 )
 
-const maxVault = 24 << 20
-const stateHeadroom = 512
-
-// A v1.0.0 vault could already occupy all 24 MiB before writing a lockout
-// timestamp or changing the authenticator. Always allow that metadata to fit.
-const maxStoredVault = maxVault + stateHeadroom
-
 var errStorage = errors.New("无法安全读写密码库，请检查文件、权限和磁盘空间")
-var errSize = errors.New("超出密码库容量，请分批处理或清理记录。当前验证码已使用，请等待下一轮再试")
 
 // Keep entropy acquisition injectable for tests. No caller may substitute a
 // predictable value when the operating system random source fails.
@@ -72,6 +64,14 @@ type sealed struct {
 	ID   string
 	Data []byte
 }
+type webSession struct {
+	idleExpiry     time.Time
+	absoluteExpiry time.Time
+}
+
+const sessionIdle = 15 * time.Minute
+const sessionAbsolute = 8 * time.Hour
+
 type vault struct {
 	mu             sync.Mutex
 	data, keys     string
@@ -79,6 +79,7 @@ type vault struct {
 	s              state
 	pending        *pairing
 	jobs           map[string]*job
+	sessions       map[[32]byte]webSession
 	now            func() time.Time
 	lock           *os.File
 	broken         bool
@@ -108,7 +109,7 @@ func readPrivate(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !f.Mode().IsRegular() || f.Size() > maxStoredVault || runtime.GOOS != "windows" && f.Mode().Perm() != 0600 {
+	if !f.Mode().IsRegular() || runtime.GOOS != "windows" && f.Mode().Perm() != 0600 {
 		return nil, errStorage
 	}
 	return os.ReadFile(path)
@@ -244,28 +245,10 @@ func openVault(data, keys string, requireExisting bool) (*vault, error) {
 	return v, nil
 }
 
-// Above the normal write limit, permit only authentication changes, deletion
-// and non-growing edits. Updates keep each sealed record's ID and position.
-func growsRecords(before, after []sealed) bool {
-	if len(before) != len(after) {
-		return len(after) > len(before)
-	}
-	for i := range after {
-		if len(after[i].Data) > len(before[i].Data) {
-			return true
-		}
-	}
-	return false
-}
-
 func (v *vault) save(next state) error {
 	b, err := json.Marshal(next)
 	if err != nil {
 		return errStorage
-	}
-	size := len(b) + v.envelope.Overhead()
-	if size > maxStoredVault || size > maxVault-stateHeadroom && growsRecords(v.s.Items, next.Items) {
-		return errSize
 	}
 	data := v.envelope.Seal(nil, nil, b, []byte("vault-v1"))
 	if err := atomicFile(filepath.Join(v.data, "vault.enc"), data); err != nil {
