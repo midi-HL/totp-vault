@@ -134,4 +134,4 @@ bash release.sh
 
 ## License
 
-MIT + NO CLAUDE License (MITNC-1.0, SPDX: `LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE). Source-available, not OSI open source: MIT-style terms for everyone except Anthropic, PBC and its affiliates/systems.
+本项目为 midi-HL 原创，按 [PolyForm Noncommercial License 1.0.0](LICENSE) 授权：仅限非商业用途；修改或分发须注明原开发者 midi-HL 与原仓库 https://github.com/midi-HL/totp-vault 。
