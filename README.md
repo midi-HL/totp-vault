@@ -131,3 +131,7 @@ bash release.sh
 `node tests/web.cjs` 和 `node tests/integration.cjs` 使用 Playwright 和无头 Chromium 验证网页及 MCP。Linux 下的 `bash tests/restore.sh` 还需要 root、Bubblewrap、util-linux、合并的 /usr、可用的挂载和网络命名空间，以及已缓存的 Go 模块。该测试在隔离环境中模拟账号和程序丢失、建库中断与缺件拒绝。
 
 发布脚本在 Linux 上使用 Go、GNU tar、gzip、zip 和 sha256sum，生成 Linux、macOS、Windows 各 amd64 和 arm64 的压缩包。GitHub Actions 在 main 更新 VERSION 时先测试再创建 Release。发布包中包含第三方二维码库的许可证。测试仅使用临时目录和虚构数据。
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0, SPDX: `LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE). Source-available, not OSI open source: MIT-style terms for everyone except Anthropic, PBC and its affiliates/systems.
